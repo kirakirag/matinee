@@ -25,7 +25,7 @@ struct RootView: View {
                     SectionStack(section: s, root: { tab(s) }, page: { destination($0, in: s) })
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .safeAreaInset(edge: .top, spacing: 0) { NowPlayingBanner() }
-                        .ignoresSafeArea(.container, edges: .top)   // up into the hidden title bar
+                        .modifier(UnderTitleBar())
                 } label: {
                     Label { Text(s.title) } icon: { Image(nsImage: sidebarIcons[s]!) }
                 }
@@ -39,7 +39,7 @@ struct RootView: View {
         // the toolbar would hide those buttons too.
         .toolbar(removing: .title)
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
-        .modifier(FullscreenToolbar())
+        .modifier(PlayerToolbar())
         .tabViewSidebarBottomBar { DownloadsIndicator() }
         .onAppear { nav.installKeyMonitor() }
         .onChange(of: recommendations) { _, on in if !on, nav.section == .forYou { nav.section = .subscriptions } }
@@ -84,12 +84,47 @@ struct RootView: View {
     }
 }
 
-/// Hides the window toolbar while the player is up in fullscreen. A modifier, so RootView's body doesn't read the player.
-private struct FullscreenToolbar: ViewModifier {
+/// While the player is up, hides the sidebar button over the video, and in fullscreen the whole window toolbar. A
+/// modifier, so RootView's body doesn't read the player.
+private struct PlayerToolbar: ViewModifier {
     @Environment(PlaybackController.self) private var player: PlaybackController?
 
     func body(content: Content) -> some View {
-        content.toolbarVisibility(player.map { $0.isFullscreen && $0.isPresented } == true ? .hidden : .automatic, for: .windowToolbar)
+        let up = player?.isPresented == true
+        content
+            .toolbarVisibility(up && player?.isFullscreen == true ? .hidden : .automatic, for: .windowToolbar)
+            .background(SidebarButtonHidden(hidden: up))
+    }
+}
+
+/// `.toolbar(removing: .sidebarToggle)` leaves the sidebar TabView's button in place, so it's hidden in AppKit.
+private struct SidebarButtonHidden: NSViewRepresentable {
+    let hidden: Bool
+
+    func makeNSView(context: Context) -> Host { Host() }
+    func updateNSView(_ view: Host, context: Context) { view.hidesButton = hidden }
+
+    final class Host: NSView {
+        var hidesButton = false { didSet { apply() } }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            DispatchQueue.main.async { self.apply() }   // SwiftUI adds the toolbar's items after the window
+        }
+        private func apply() {
+            window?.toolbar?.items.first { $0.itemIdentifier.rawValue.hasSuffix(".toggleSidebar") }?.isHidden = hidesButton
+        }
+    }
+}
+
+/// Runs the content up into the hidden title bar beside the sidebar. Not with the sidebar collapsed: the window buttons
+/// and the sidebar button are then over the content's top.
+private struct UnderTitleBar: ViewModifier {
+    @State private var besideSidebar = true
+
+    func body(content: Content) -> some View {
+        content
+            .onGeometryChange(for: Bool.self) { $0.frame(in: .global).minX > 0 } action: { besideSidebar = $0 }
+            .ignoresSafeArea(.container, edges: besideSidebar ? .top : [])
     }
 }
 
