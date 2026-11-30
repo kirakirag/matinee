@@ -1,6 +1,7 @@
 import AppKit
 import CMpv
 import MatineeKit
+import os
 
 /// One libmpv instance with its view. Events are drained on the main thread; callbacks are delivered there too.
 /// The owner never reuses the instance after `shutdown()`.
@@ -22,7 +23,11 @@ final class MPVPlayer {
         "tls-verify": "yes", "tls-ca-file": "/etc/ssl/cert.pem",
     ]
 
-    private enum Observed: UInt64 { case timePos = 1, duration, pause, eofReached, volume, speed, pausedForCache }
+    private enum Observed: UInt64 { case timePos = 1, duration, pause, eofReached, volume, speed, pausedForCache, videoTrack }
+
+    private static let log = Logger(subsystem: "local.kirakirag.matinee", category: "mpv")
+    /// Times a load's video is brought back after mpv drops it, before it is left as it is.
+    private static let videoRecoveries = 3
 
     /// Whether the bundled libmpv is the patched one (Scripts/build_mpv.sh writes the marker).
     static let metalAvailable: Bool = {
@@ -54,6 +59,16 @@ final class MPVPlayer {
     private var lastLog = ""
     /// While a seek is in flight, time-pos still reports the old position; it is not forwarded.
     private var seeks = SeekCoalescer()
+    /// When mpv's video output fails, mpv deselects the video track and goes on with audio only, which leaves the
+    /// player black. The track the file showed is kept so it can be selected again. Only followed between FILE_LOADED
+    /// and the next load, stop or end, so a change left over from the previous file is ignored.
+    private var fileLoaded = false
+    /// Bumped by every load, stop and end, so a recovery for an earlier file does nothing.
+    private var fileGeneration = 0
+    private var shownTrack: Int64?
+    private var selectedTrack: Int64?
+    private var recovering = false
+    private var recoveriesLeft = 0
 
     var onTime: ((_ position: Double, _ duration: Double?) -> Void)?
     var onPause: ((Bool) -> Void)?
@@ -98,6 +113,7 @@ final class MPVPlayer {
         mpv_observe_property(handle, Observed.volume.rawValue, "volume", MPV_FORMAT_DOUBLE)
         mpv_observe_property(handle, Observed.speed.rawValue, "speed", MPV_FORMAT_DOUBLE)
         mpv_observe_property(handle, Observed.pausedForCache.rawValue, "paused-for-cache", MPV_FORMAT_FLAG)
+        mpv_observe_property(handle, Observed.videoTrack.rawValue, "current-tracks/video/id", MPV_FORMAT_INT64)
         if Self.usesMetal {
             view = host
             glView = nil
@@ -144,6 +160,7 @@ final class MPVPlayer {
     func load(_ r: Resolved, start: Double) {
         lastLog = ""
         seeks.reset()
+        forgetFile()
         let plan = MPVLoadPlan(r, start: start, streams: MPVLoadPlan.usesRangedStream(r) ? streams.register(r) : nil)
         command(["change-list", "http-header-fields", "clr", ""])
         for field in plan.headerFields { command(["change-list", "http-header-fields", "append", field]) }
@@ -183,6 +200,7 @@ final class MPVPlayer {
     func loadFile(_ url: URL, start: Double) {
         lastLog = ""
         seeks.reset()
+        forgetFile()
         streams.clear()
         command(["change-list", "http-header-fields", "clr", ""])
         var args = ["loadfile", url.path, "replace", "-1"]
@@ -196,7 +214,51 @@ final class MPVPlayer {
 
     func hideSubtitles() { setProperty("sid", "no") }
 
-    func stop() { command(["stop"]) }
+    func stop() {
+        forgetFile()
+        command(["stop"])
+    }
+
+    private func forgetFile() {
+        fileLoaded = false
+        fileGeneration += 1
+        shownTrack = nil
+        selectedTrack = nil
+        recovering = false
+    }
+
+    /// Selects the dropped track again a second later, which makes mpv create a new video output and carry on from
+    /// where it is; a failure that passes (the display waking) gets the next try. A second after selecting, the track
+    /// should be back: a try that failed may have shown no change at all, so this checks rather than waits for one.
+    /// mpv acts on `vid` only when its value changes, so it goes through "no"; "auto" after keeps later files'
+    /// default selection (it picks the same track, so nothing switches again).
+    private func recoverVideo(_ track: Int64) {
+        guard recoveriesLeft > 0 else {
+            recovering = false
+            Self.log.error("video dropped; giving up after \(Self.videoRecoveries) tries, audio only")
+            return
+        }
+        recoveriesLeft -= 1
+        recovering = true
+        Self.log.error("video dropped; selecting track \(track) again")
+        let generation = fileGeneration
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard let self, fileGeneration == generation else { return }
+            setProperty("vid", "no")
+            setProperty("vid", String(track))
+            setProperty("vid", "auto")
+            try? await Task.sleep(for: .seconds(1))
+            guard fileGeneration == generation else { return }
+            if selectedTrack == nil {
+                recoverVideo(track)
+            } else {
+                recovering = false
+                Self.log.notice("video back")
+            }
+        }
+    }
+
     func seek(to seconds: Double) { issue(seeks.request(to: seconds, duration: duration, exact: false)) }
 
     /// Shows the target at once; exact seeks decode from the previous keyframe up to it, others land on the keyframe.
@@ -275,6 +337,8 @@ final class MPVPlayer {
         while let event = mpv_wait_event(handle, 0), event.pointee.event_id != MPV_EVENT_NONE {
             switch event.pointee.event_id {
             case MPV_EVENT_FILE_LOADED:
+                fileLoaded = true
+                recoveriesLeft = Self.videoRecoveries
                 glView?.fileLoaded()
                 waitingForFirstFrame = glView == nil
                 onFileLoaded?()
@@ -293,9 +357,16 @@ final class MPVPlayer {
             case MPV_EVENT_LOG_MESSAGE:
                 let m = event.pointee.data.assumingMemoryBound(to: mpv_event_log_message.self).pointee
                 lastLog = String(cString: m.text)
+                let line = "[\(String(cString: m.prefix))] \(lastLog.trimmingCharacters(in: .whitespacesAndNewlines))"
+                if m.log_level.rawValue <= MPV_LOG_LEVEL_ERROR.rawValue {
+                    Self.log.error("\(line, privacy: .public)")
+                } else {
+                    Self.log.warning("\(line, privacy: .public)")
+                }
             case MPV_EVENT_END_FILE:
                 let end = event.pointee.data.assumingMemoryBound(to: mpv_event_end_file.self).pointee
                 seeks.reset()
+                forgetFile()
                 if end.reason == MPV_END_FILE_REASON_ERROR {
                     // The stream failure (or log line) carries the HTTP status, which the error code alone does not.
                     onLoadError?("\(String(cString: mpv_error_string(end.error))) \(streams.failure ?? lastLog)".trimmingCharacters(in: .whitespacesAndNewlines))
@@ -335,6 +406,14 @@ final class MPVPlayer {
             if let waiting = value?.assumingMemoryBound(to: Int32.self).pointee { onBuffering?(waiting != 0) }
         case .eofReached:
             if let eof = value?.assumingMemoryBound(to: Int32.self).pointee, eof != 0 { onEndOfFile?() }
+        case .videoTrack:
+            guard fileLoaded else { return }
+            selectedTrack = value?.assumingMemoryBound(to: Int64.self).pointee
+            if let selectedTrack {
+                shownTrack = selectedTrack
+            } else if !recovering, let shownTrack {
+                recoverVideo(shownTrack)
+            }
         }
     }
 }
