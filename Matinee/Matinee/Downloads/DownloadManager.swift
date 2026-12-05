@@ -3,7 +3,8 @@ import MatineeKit
 import Observation
 
 /// Saves videos for offline viewing: owns the `download` table and runs at most two downloads at a time through
-/// its own worker, oldest first.
+/// its own worker, oldest first. Keeps the saved videos within Settings' "Downloads limit" and deletes a video once
+/// it's watched to the end.
 @MainActor @Observable final class DownloadManager {
     private static let maxRunning = 2
 
@@ -23,6 +24,8 @@ import Observation
 
     /// Set by the app: shows a short notice in the window.
     @ObservationIgnored var onNotice: ((String) -> Void)?
+    /// Set by the app: the video in the player, which the limit never deletes.
+    @ObservationIgnored var playing: (() -> String?)?
 
     @ObservationIgnored private let store: Store
     @ObservationIgnored private let worker: WorkerClient
@@ -31,6 +34,8 @@ import Observation
     @ObservationIgnored private var running: [String: Task<Void, Never>] = [:]
     /// Finished downloads whose subtitles are still being saved.
     @ObservationIgnored private var savingSubtitles: [String: Task<Void, Never>] = [:]
+    /// Settings' "Downloads limit" in GB (0: none), as last applied.
+    @ObservationIgnored private var limitGB = UserDefaults.standard.integer(forKey: "downloadLimitGB")
 
     init(store: Store, worker: WorkerClient, sponsorBlock: SponsorBlockService?, directory: URL = DownloadFiles.directory) {
         self.store = store
@@ -41,6 +46,16 @@ import Observation
         items = DownloadQueue.requeueInterrupted(rows)
         for (old, new) in zip(rows, items) where old != new { try? store.upsertDownload(new) }
         startNext()
+        enforceLimit()
+        NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let limit = UserDefaults.standard.integer(forKey: "downloadLimitGB")
+                guard limit != self.limitGB else { return }
+                self.limitGB = limit
+                self.enforceLimit()
+            }
+        }
     }
 
     /// Queues the video. Already saved or on its way: nothing happens; failed before: tried again.
@@ -75,6 +90,32 @@ import Observation
         startNext()
     }
 
+    /// The player finished `videoId` (watched to the end): its download is no longer needed.
+    func watched(_ videoId: String) {
+        guard let d = items.first(where: { $0.videoId == videoId }) else { return }
+        delete(videoId)
+        onNotice?("Deleted watched “\(d.title.isEmpty ? videoId : d.title)” from Downloads")
+    }
+
+    /// Deletes the least recently used finished downloads (added or played longest ago) until the rest fit in the
+    /// limit. The video playing and `saved` (just finished) stay.
+    private func enforceLimit(saved: String? = nil) {
+        guard limitGB > 0 else { return }
+        let entries = items.filter { $0.state == .done }.map { d in
+            let file = LocalCopy.file(for: d, in: directory, exists: { FileManager.default.fileExists(atPath: $0.path) })
+            let bytes = file.flatMap { try? FileManager.default.attributesOfItem(atPath: $0.path)[.size] as? Int64 } ?? 0
+            let played = (try? store.historyEntry(videoId: d.videoId))?.watchedAt ?? .distantPast
+            return DownloadCache.Entry(videoId: d.videoId, bytes: bytes, lastUsed: max(d.addedAt, played))
+        }
+        let keep = Set([saved, playing?()].compactMap { $0 })
+        let gone = DownloadCache.evictions(entries, limitGB: limitGB, keep: keep)
+        for id in gone { delete(id) }
+        if !gone.isEmpty {
+            onNotice?(gone.count == 1 ? "Deleted 1 download to stay under \(limitGB) GB"
+                                      : "Deleted \(gone.count) downloads to stay under \(limitGB) GB")
+        }
+    }
+
     private func startNext() {
         // `items` is newest first, so the oldest queued row is the last one.
         while running.count < Self.maxRunning,
@@ -106,6 +147,7 @@ import Observation
                     d.lengthSeconds = d.lengthSeconds ?? result.duration.map { Int($0) }
                 }
                 saveSubtitles(videoId, result.subtitles)
+                enforceLimit(saved: videoId)
             } catch is CancellationError {
                 // Deleted while downloading: `delete` already cleaned up.
             } catch {

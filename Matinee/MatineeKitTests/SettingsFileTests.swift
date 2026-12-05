@@ -28,7 +28,8 @@ private func object(_ data: Data) throws -> [String: Any] {
     #expect(sponsor == Dictionary(uniqueKeysWithValues: SponsorBlock.categories.map { ($0.id, $0.defaultOn) }))
     #expect(o["subtitleLanguage"] as? String == "")
     #expect(o["audioLanguage"] as? String == "")
-    #expect(o.count == 12)
+    #expect(o["downloadLimitGB"] as? Int == 0)
+    #expect(o.count == 13)
 }
 
 @Test func jsonReflectsStoredValues() throws {

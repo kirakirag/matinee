@@ -29,8 +29,11 @@ struct SettingsView: View {
     /// Read by LocalModels.isEnabled.
     @AppStorage("localModels") private var localModels = true
     @Environment(LocalModels.self) private var models: LocalModels?
+    /// Read by DownloadManager: GB, one of `DownloadCache.limits`; 0 is no limit.
+    @AppStorage("downloadLimitGB") private var downloadLimitGB = 0
 
-    /// The row the keyboard is on: j/k or ↑/↓ move, Space or Return flips or activates, h/l or ←/→ change a value,
+    /// The row the keyboard is on: j/k or ↑/↓ move, Space or Return flips or activates, h/l or ←/→ change a value
+    /// (the quality, the downloads limit, a switch),
     /// ⌫ on the models row deletes them; Return on the Brave profile edits it, Return or Escape leave the field.
     @State private var selected: Row = .quality
     @FocusState private var editingBrave: Bool
@@ -42,13 +45,14 @@ struct SettingsView: View {
         case recommendations, localModels, models
         case takeout
         case sponsor(String)
+        case downloadLimit
         case brave
     }
 
     private var rows: [Row] {
         [.quality, .opengl, .headGestures, .headSetup, .headReset, .dearrowTitles, .dearrowThumbnails, .comments, .subscriptions,
          .recommendations, .localModels, .models, .takeout]
-            + SponsorBlock.categories.map { .sponsor($0.id) } + [.brave]
+            + SponsorBlock.categories.map { .sponsor($0.id) } + [.downloadLimit, .brave]
     }
 
     private func isSelectable(_ row: Row) -> Bool {
@@ -150,6 +154,11 @@ struct SettingsView: View {
                 Text("U to undo a skip")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            Section("Downloads limit") {
+                DownloadLimitSlider(limitGB: $downloadLimitGB).row(.downloadLimit, selected)
+                Text("When downloads take more than this, the ones unused longest are deleted. A video watched to the end is deleted from Downloads.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Section("Open in Brave") {
                 TextField("Brave profile", text: $braveProfile, prompt: Text("Default"))
                     .focused($editingBrave)
@@ -159,7 +168,7 @@ struct SettingsView: View {
                 Text("From brave://version → Profile Path")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Text("j/k move · Space flips · h/l change the quality · ⌫ deletes the models")
+            Text("j/k move · Space flips · h/l change the quality or limit · ⌫ deletes the models")
                 .font(.caption).foregroundStyle(.tertiary)
         }
         .formStyle(.grouped)
@@ -242,11 +251,17 @@ struct SettingsView: View {
         if all.indices.contains(j) { selected = all[j] }
     }
 
-    /// ←/→ on the quality picker step through the qualities; on a switch they turn it off/on.
+    /// ←/→ on the quality picker step through the qualities, on the downloads limit through its stops; on a switch they
+    /// turn it off/on.
     private func change(_ step: Int) {
         if selected == .quality {
             let q = SettingsFile.qualities, i = q.firstIndex(of: defaultQuality) ?? 0
             defaultQuality = q[min(max(i + step, 0), q.count - 1)]
+            return
+        }
+        if selected == .downloadLimit {
+            let l = DownloadCache.limits, i = l.firstIndex(of: downloadLimitGB) ?? l.count - 1
+            downloadLimitGB = l[min(max(i + step, 0), l.count - 1)]
             return
         }
         if let value = toggleValue(selected), value != (step > 0) { flip(selected) }
@@ -257,6 +272,9 @@ struct SettingsView: View {
         case .quality:
             let q = SettingsFile.qualities
             defaultQuality = q[((q.firstIndex(of: defaultQuality) ?? 0) + 1) % q.count]
+        case .downloadLimit:
+            let l = DownloadCache.limits
+            downloadLimitGB = l[((l.firstIndex(of: downloadLimitGB) ?? l.count - 1) + 1) % l.count]
         case .models:
             guard let models, let action = modelsAction(models) else { return }
             action()
@@ -364,6 +382,40 @@ private struct ModelsRow: View {
         .onChange(of: enabled, initial: true) {
             if enabled { if models.state == .absent { models.download() } } else { models.cancel() }
         }
+    }
+}
+
+/// The downloads limit as a slider with a stop per value, its labels above the stops: 5, 16, 32 GB and No limit.
+private struct DownloadLimitSlider: View {
+    @Binding var limitGB: Int
+    private let limits = DownloadCache.limits
+    /// The slider's ends sit this far in from its edges, so the labels line up with the stops.
+    private let inset: CGFloat = 10
+
+    private var index: Binding<Double> {
+        Binding(get: { Double(limits.firstIndex(of: limitGB) ?? limits.count - 1) },
+                set: { limitGB = limits[min(max(Int($0.rounded()), 0), limits.count - 1)] })
+    }
+
+    var body: some View {
+        VStack(spacing: 4) {
+            GeometryReader { g in
+                ForEach(limits.indices, id: \.self) { i in
+                    let x = inset + (g.size.width - 2 * inset) * CGFloat(i) / CGFloat(limits.count - 1)
+                    Text(limits[i] == 0 ? "No limit" : "\(limits[i]) GB")
+                        .font(.caption)
+                        .foregroundStyle(limits[i] == limitGB ? .primary : .secondary)
+                        .fixedSize()
+                        .frame(width: g.size.width, alignment: i == 0 ? .leading : i == limits.count - 1 ? .trailing : .center)
+                        .offset(x: i == 0 || i == limits.count - 1 ? 0 : x - g.size.width / 2)
+                }
+            }
+            .frame(height: 16)
+            Slider(value: index, in: 0...Double(limits.count - 1), step: 1)
+                .labelsHidden()
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Downloads limit")
     }
 }
 

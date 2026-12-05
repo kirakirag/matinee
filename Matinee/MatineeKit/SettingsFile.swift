@@ -18,6 +18,7 @@ public enum SettingsFile {
     public static func json(from defaults: UserDefaults) -> Data {
         var o: [String: Any] = [
             "defaultQuality": defaults.integer(forKey: "defaultQuality"),
+            "downloadLimitGB": defaults.integer(forKey: "downloadLimitGB"),
             "sponsorblock": Dictionary(uniqueKeysWithValues: SponsorBlock.categories.map {
                 ($0.id, defaults.object(forKey: "sponsorblock.\($0.id)") as? Bool ?? $0.defaultOn)
             }),
@@ -40,6 +41,10 @@ public enum SettingsFile {
             switch key {
             case "defaultQuality":
                 if let n = number(value), !isBool(n), qualities.contains(n.intValue), n.doubleValue == Double(n.intValue) {
+                    defaults.set(n.intValue, forKey: key)
+                } else { skipped.append(key) }
+            case "downloadLimitGB":
+                if let n = number(value), !isBool(n), DownloadCache.limits.contains(n.intValue), n.doubleValue == Double(n.intValue) {
                     defaults.set(n.intValue, forKey: key)
                 } else { skipped.append(key) }
             case _ where strings.contains(key):

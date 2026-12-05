@@ -100,6 +100,8 @@ import os
     @ObservationIgnored var onOpenChannel: ((ChannelRef, String) -> Void)?
     /// Set by the app: saves the current video for offline viewing (`s` in the player).
     @ObservationIgnored var onSaveOffline: ((Item) -> Void)?
+    /// Called when the user leaves a video watched to the end, so its download can go.
+    @ObservationIgnored var onWatched: ((String) -> Void)?
     /// Set by the app: subscribes to the current video's channel, or unsubscribes (`d` in the player).
     @ObservationIgnored var onToggleSubscription: ((Item) -> Void)?
     /// Set by the app: the first page of a video's comments, and the page after a cursor (read-only), from the list worker.
@@ -239,7 +241,10 @@ import os
         player.onEndOfFile = { [weak self] in self?.endOfFile() }
         player.onLoadError = { [weak self] in self?.loadFailed($0) }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.saveHistory() }
+            MainActor.assumeIsolated {
+                self?.saveHistory()
+                self?.reportIfWatched()
+            }
         }
         NotificationCenter.default.addObserver(forName: NSWindow.didEnterFullScreenNotification, object: nil, queue: .main) { [weak self] note in
             let window = note.object as? NSWindow
@@ -316,6 +321,7 @@ import os
 
     private func start(_ item: Item) {
         saveHistory()
+        reportIfWatched()
         openTask?.cancel()
         unloadTask?.cancel()
         unloaded = false
@@ -377,6 +383,7 @@ import os
         leaveFullscreen()
         menuIndex = nil
         saveHistory()
+        reportIfWatched()
         player.pause()
         isPresented = false
         isMini = false
@@ -638,6 +645,13 @@ import os
         let entry = HistoryEntry(videoId: item.videoId, title: item.title, channelId: item.channelId, channelName: item.channelName,
                                  lengthSeconds: item.lengthSeconds ?? duration.map { Int($0) }, publishedAt: item.publishedAt, watchedAt: .now, positionSeconds: position)
         do { try store.upsert([entry]) } catch { logger.error("history save failed: \(error.localizedDescription, privacy: .public)") }
+    }
+
+    /// Leaving the current video (another one, closing, quitting, its end): tells `onWatched` if it was watched to the end.
+    private func reportIfWatched() {
+        guard let item, started,
+              DownloadCache.isFinished(position: position, length: item.lengthSeconds ?? duration.map { Int($0) }) else { return }
+        onWatched?(item.videoId)
     }
 
     // MARK: Opening
@@ -1138,6 +1152,7 @@ import os
         case .ignore: break
         case .stay:
             saveHistory()
+            reportIfWatched()
             leaveFullscreen()
         case .advance: advance { $0.next() }   // start() saves the history
         case .failed(let message):

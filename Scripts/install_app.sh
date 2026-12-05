@@ -96,7 +96,8 @@ fi
 if $release; then
     rm -f dist/Matinee.zip dist/Matinee.zip.sha256
     mkdir -p dist
-    ditto -c -k --keepParent "$app" dist/Matinee.zip
+    # In UTC: a zip stores local times, which would give away the time zone next to its UTC times.
+    TZ=UTC ditto -c -k --keepParent "$app" dist/Matinee.zip
     (cd dist && shasum -a 256 Matinee.zip >Matinee.zip.sha256)
     echo "Wrote dist/Matinee.zip and dist/Matinee.zip.sha256 (signed with $IDENTITY)"
     exit 0

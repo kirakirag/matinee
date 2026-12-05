@@ -90,6 +90,8 @@ struct MatineeApp: App {
             downloads?.save(videoId: item.videoId, title: item.title, channelName: item.channelName,
                             channelId: item.channelId, lengthSeconds: item.lengthSeconds)
         }
+        player?.onWatched = { [weak downloads] in downloads?.watched($0) }
+        downloads?.playing = { [weak player] in player?.item?.videoId }
         player?.onOpenChannel = { [weak nav] ref, name in nav?.push(.channel(ref, name: name)) }
         let subscriptions = (try? store.get()).map { Subscriptions(store: $0) }
         subscriptions?.onChange = { [weak feed] in feed?.subscriptionsChanged() }
