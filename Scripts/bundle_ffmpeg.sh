@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-FFMPEG_VERSION=9.0.2
+FFMPEG_VERSION=9.1
 FFMPEG=/opt/homebrew/opt/ffmpeg/bin/ffmpeg
 LIB=Matinee/Matinee/Mpv.bundle/lib
 OUT=Matinee/Matinee/Mpv.bundle/bin/ffmpeg

@@ -59,5 +59,7 @@ cp Scripts/mpv/*.patch Scripts/build_mpv.sh Scripts/bundle_mpv.sh "$dir/mpv-patc
 echo "mpv $MPV_VERSION"
 
 mkdir -p dist
-tar -C "$out" -cf dist/Matinee-sources.tar Matinee-sources
+# Neutral owners and no extended attributes: tar would otherwise record the builder's user name.
+tar --uid 0 --gid 0 --uname root --gname wheel --no-xattrs --no-mac-metadata \
+    -C "$out" -cf dist/Matinee-sources.tar Matinee-sources
 echo "Wrote dist/Matinee-sources.tar ($(du -h dist/Matinee-sources.tar | cut -f1))"
