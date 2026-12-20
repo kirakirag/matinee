@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 import MatineeKit
 import Observation
@@ -29,40 +30,40 @@ import Observation
 
     @ObservationIgnored private let store: Store
     @ObservationIgnored private let worker: WorkerClient
-    @ObservationIgnored private let sponsorBlock: SponsorBlockService?
+    @ObservationIgnored private let extras: DownloadExtras
     @ObservationIgnored private let directory: URL
     @ObservationIgnored private var running: [String: Task<Void, Never>] = [:]
-    /// Finished downloads whose subtitles are still being saved.
-    @ObservationIgnored private var savingSubtitles: [String: Task<Void, Never>] = [:]
-    /// Settings' "Downloads limit" in GB (0: none), as last applied.
-    @ObservationIgnored private var limitGB = UserDefaults.standard.integer(forKey: "downloadLimitGB")
+    @ObservationIgnored private lazy var storageLimit = DownloadLimit(
+        store: store, directory: directory, playing: { [weak self] in self?.playing?() }
+    ) { [weak self] ids, notice in
+        guard let self else { return }
+        if ids.allSatisfy({ self.delete($0) }) { self.onNotice?(notice) }
+    }
 
     init(store: Store, worker: WorkerClient, sponsorBlock: SponsorBlockService?, directory: URL = DownloadFiles.directory) {
         self.store = store
         self.worker = worker
-        self.sponsorBlock = sponsorBlock
+        self.extras = DownloadExtras(directory: directory, sponsorBlock: sponsorBlock)
         self.directory = directory
         let rows = (try? store.downloads()) ?? []
         items = DownloadQueue.requeueInterrupted(rows)
         for (old, new) in zip(rows, items) where old != new { try? store.upsertDownload(new) }
         startNext()
-        enforceLimit()
-        NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                let limit = UserDefaults.standard.integer(forKey: "downloadLimitGB")
-                guard limit != self.limitGB else { return }
-                self.limitGB = limit
-                self.enforceLimit()
-            }
-        }
+        storageLimit.enforce()
     }
 
     /// Queues the video. Already saved or on its way: nothing happens; failed before: tried again.
     func save(videoId: String, title: String, channelName: String, channelId: String?, lengthSeconds: Int?) {
         guard VideoID.isValid(videoId) else { return }
         if let existing = items.first(where: { $0.videoId == videoId }) {
-            if case .failed = existing.state { retry(videoId) }
+            switch existing.state {
+            case .failed: retry(videoId)
+            case .done where LocalCopy.file(for: existing, in: directory) == nil:
+                // The user removed the copy in Finder.
+                update(videoId) { $0.state = .queued; $0.bytes = nil }
+                startNext()
+            default: break
+            }
             return
         }
         let d = Download(videoId: videoId, title: title, channelName: channelName, channelId: channelId,
@@ -80,94 +81,79 @@ import Observation
     }
 
     /// Stops a running download (the worker removes its partial files) and deletes the row and every file.
-    func delete(_ videoId: String) {
+    @discardableResult func delete(_ videoId: String) -> Bool {
+        guard items.contains(where: { $0.videoId == videoId }) else { return false }
         running.removeValue(forKey: videoId)?.cancel()
-        savingSubtitles.removeValue(forKey: videoId)?.cancel()
-        items.removeAll { $0.videoId == videoId }
+        extras.cancel(videoId)
         progress[videoId] = nil
-        try? store.removeDownload(videoId: videoId)
-        try? DownloadFiles.removeAll(videoId: videoId, in: directory)
-        startNext()
+        defer { startNext() }
+        do {
+            try DownloadFiles.removeAll(videoId: videoId, in: directory)
+            try store.removeDownload(videoId: videoId)
+            items.removeAll { $0.videoId == videoId }
+            storageLimit.removed(videoId)
+            return true
+        } catch {
+            let message = "Couldn't remove download: \(error.localizedDescription)"
+            update(videoId) { $0.state = .failed(message) }
+            onNotice?(message)
+            return false
+        }
     }
 
     /// The player finished `videoId` (watched to the end): its download is no longer needed.
     func watched(_ videoId: String) {
-        guard let d = items.first(where: { $0.videoId == videoId }) else { return }
-        delete(videoId)
+        guard let d = items.first(where: { $0.videoId == videoId }), d.state == .done else { return }
+        guard delete(videoId) else { return }
         onNotice?("Deleted watched “\(d.title.isEmpty ? videoId : d.title)” from Downloads")
-    }
-
-    /// Deletes the least recently used finished downloads (added or played longest ago) until the rest fit in the
-    /// limit. The video playing and `saved` (just finished) stay.
-    private func enforceLimit(saved: String? = nil) {
-        guard limitGB > 0 else { return }
-        let entries = items.filter { $0.state == .done }.map { d in
-            let file = LocalCopy.file(for: d, in: directory, exists: { FileManager.default.fileExists(atPath: $0.path) })
-            let bytes = file.flatMap { try? FileManager.default.attributesOfItem(atPath: $0.path)[.size] as? Int64 } ?? 0
-            let played = (try? store.historyEntry(videoId: d.videoId))?.watchedAt ?? .distantPast
-            return DownloadCache.Entry(videoId: d.videoId, bytes: bytes, lastUsed: max(d.addedAt, played))
-        }
-        let keep = Set([saved, playing?()].compactMap { $0 })
-        let gone = DownloadCache.evictions(entries, limitGB: limitGB, keep: keep)
-        for id in gone { delete(id) }
-        if !gone.isEmpty {
-            onNotice?(gone.count == 1 ? "Deleted 1 download to stay under \(limitGB) GB"
-                                      : "Deleted \(gone.count) downloads to stay under \(limitGB) GB")
-        }
     }
 
     private func startNext() {
         // `items` is newest first, so the oldest queued row is the last one.
         while running.count < Self.maxRunning,
               let next = items.last(where: { $0.state == .queued && running[$0.videoId] == nil }) {
-            start(next.videoId)
+            start(next)
         }
     }
 
-    private func start(_ videoId: String) {
+    private func start(_ item: Download) {
+        let videoId = item.videoId
         update(videoId) { $0.state = .downloading }
-        let worker = worker, directory = directory, sponsorBlock = sponsorBlock
+        let worker = worker, directory = directory
         let quality = UserDefaults.standard.integer(forKey: "defaultQuality")   // Settings' default; 0 is Best
+        let report: @Sendable (DownloadProgress) -> Void = { [weak self] value in
+            Task { @MainActor in
+                guard let self, self.running[videoId] != nil,
+                      self.items.first(where: { $0.videoId == videoId })?.addedAt == item.addedAt else { return }
+                self.progress[videoId] = value
+            }
+        }
         running[videoId] = Task {
             do {
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                let result = try await worker.download(videoId, to: directory, maxHeight: quality > 0 ? quality : nil) { p in
-                    Task { @MainActor [weak self] in
-                        if self?.running[videoId] != nil { self?.progress[videoId] = p }
-                    }
+                let result = try await worker.download(videoId, to: directory, maxHeight: quality > 0 ? quality : nil,
+                                                       progress: report)
+                try Task.checkCancellation()
+                let file = directory.appending(path: "\(videoId).mp4")
+                guard let size = LocalCopy.fileSize(file), size > 0 else {
+                    throw WorkerError.failed("The saved video is empty or missing.")
                 }
-                // Stored with the download, so skipping works offline too.
-                _ = await sponsorBlock?.segments(for: videoId)
                 finish(videoId) { d in
                     d.state = .done
-                    d.bytes = result.bytes
+                    d.bytes = Int(size)
                     if d.title.isEmpty { d.title = result.title ?? "" }
                     if d.channelName.isEmpty { d.channelName = result.channel ?? "" }
                     d.channelId = d.channelId ?? result.channelId
-                    d.lengthSeconds = d.lengthSeconds ?? result.duration.map { Int($0) }
+                    d.lengthSeconds = d.lengthSeconds ?? result.duration.flatMap {
+                        $0 > 0 && $0 < Double(Int.max) ? Int($0) : nil
+                    }
                 }
-                saveSubtitles(videoId, result.subtitles)
-                enforceLimit(saved: videoId)
-            } catch is CancellationError {
-                // Deleted while downloading: `delete` already cleaned up.
+                extras.save(videoId, tracks: result.subtitles)
+                storageLimit.enforce(saved: videoId)
             } catch {
+                guard !Task.isCancelled else { return }
                 finish(videoId) { $0.state = .failed(Self.message(for: error)) }
             }
-        }
-    }
-
-    /// Keeps the video's caption tracks next to its file, so they show offline. Runs after the download is done
-    /// (about a second per track), outside the two download slots.
-    private func saveSubtitles(_ videoId: String, _ tracks: [SubtitleTrack]) {
-        guard !tracks.isEmpty, items.contains(where: { $0.videoId == videoId && $0.state == .done }) else { return }
-        let directory = directory
-        savingSubtitles[videoId] = Task {
-            await SubtitleStore(directory: directory).save(videoId: videoId, tracks: tracks, in: directory)
-            // Deleted while saving: a file written after `delete` cleaned up goes too.
-            if !items.contains(where: { $0.videoId == videoId }) {
-                try? DownloadFiles.removeAll(videoId: videoId, in: directory)
-            }
-            savingSubtitles[videoId] = nil
         }
     }
 
@@ -189,3 +175,4 @@ import Observation
         return PlaybackFailure.classify(error).message
     }
 }
+#endif

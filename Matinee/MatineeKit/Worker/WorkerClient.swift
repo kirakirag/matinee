@@ -1,16 +1,29 @@
 import Foundation
 import os
 
+/// A running worker: requests go to `input`, reply lines come from `output` (stderr lines from `errors`), and `stop`
+/// ends it. On the Mac it is a process; the iOS app runs the worker in-process on pipes.
+public struct WorkerConnection: Sendable {
+    public let input: FileHandle
+    public let output: FileHandle
+    public let errors: FileHandle?
+    public let stop: @Sendable () -> Void
+
+    public init(input: FileHandle, output: FileHandle, errors: FileHandle?, stop: @escaping @Sendable () -> Void) {
+        self.input = input
+        self.output = output
+        self.errors = errors
+        self.stop = stop
+    }
+}
+
 /// Talks to the long-lived yt-dlp worker (`matinee_worker.py`) over JSON lines on stdin/stdout.
-/// The process starts on first use; if it exits, pending requests fail with `.crashed` and the next
+/// The worker starts on first use; if it exits, pending requests fail with `.crashed` and the next
 /// request starts a new one. Up to `parallel` requests are sent at once (the worker runs them concurrently);
 /// the rest queue here, and each one's timeout starts when it is sent. A request that times out kills the
 /// worker, failing the others in flight with it, and the queue moves on to a fresh one.
 public actor WorkerClient {
-    private let executable: URL
-    private let arguments: [String]
-    private let workingDirectory: URL
-    private let environment: [String: String]
+    private let connect: @Sendable () throws -> WorkerConnection
     private let timeout: Duration
     private let firstTimeout: Duration
     private let parallel: Int
@@ -18,30 +31,42 @@ public actor WorkerClient {
     /// MATINEE_WORKER_DEBUG=1 in the app's environment: the worker logs verbosely and its stderr is echoed.
     private static let debugEcho = ProcessInfo.processInfo.environment["MATINEE_WORKER_DEBUG"] == "1"
 
-    private var process: Process?
-    private var stdin: FileHandle?
+    private var connection: WorkerConnection?
     private var generation = 0
     private var nextRid = 1
-    private var pending: [Int: CheckedContinuation<Data, any Error>] = [:]
-    private var queue: [(rid: Int, line: Data)] = []
-    /// Requests sent and not yet answered, with their timeout timers.
-    private var inFlight: [Int: Task<Void, Never>] = [:]
-    /// Progress callbacks of downloads, by rid.
-    private var progressHandlers: [Int: @Sendable (DownloadProgress) -> Void] = [:]
-    /// Rids whose replies nobody waits for any more (cancelled downloads and the cancel requests themselves).
-    private var droppedReplies: Set<Int> = []
-    /// Whether the current process has answered yet; until then requests get `firstTimeout` (it may still be loading).
+    private typealias Progress = @Sendable (DownloadProgress) -> Void
+
+    private struct Request {
+        let rid: Int
+        let line: Data
+        let destination: URL?
+        var continuation: CheckedContinuation<Data, any Error>?
+        var progress: Progress?
+        var timer: Task<Void, Never>?
+    }
+
+    private var queue: [Request] = []
+    private var inFlight: [Int: Request] = [:]
+    /// Whether the current worker has answered yet; until then requests get `firstTimeout` (it may still be loading).
     private var responded = false
 
-    public init(executable: URL, arguments: [String], workingDirectory: URL, environment: [String: String],
+    /// `connect` starts a worker; it is called again after one ends or is stopped.
+    public init(connect: @escaping @Sendable () throws -> WorkerConnection,
                 timeout: Duration = .seconds(30), firstTimeout: Duration = .seconds(90), parallel: Int = 1) {
-        self.executable = executable
-        self.arguments = arguments
-        self.workingDirectory = workingDirectory
-        self.environment = environment
+        self.connect = connect
         self.timeout = timeout
         self.firstTimeout = firstTimeout
         self.parallel = max(parallel, 1)
+    }
+
+    #if os(macOS)
+    /// The worker as a process of its own.
+    public init(executable: URL, arguments: [String], workingDirectory: URL, environment: [String: String],
+                timeout: Duration = .seconds(30), firstTimeout: Duration = .seconds(90), parallel: Int = 1) {
+        self.init(connect: {
+            try Self.launch(executable: executable, arguments: arguments, workingDirectory: workingDirectory,
+                            environment: environment)
+        }, timeout: timeout, firstTimeout: firstTimeout, parallel: parallel)
     }
 
     /// The worker bundled in `Runtime.bundle`, run with its cwd and caches in the container's Caches folder.
@@ -70,22 +95,47 @@ public actor WorkerClient {
             parallel: parallel)
     }
 
-    public func resolve(_ id: String, clients: [String]? = nil, maxHeight: Int? = nil) async throws -> Resolved {
-        guard VideoID.isValid(id) else { throw WorkerError.invalidID }
-        let rid = nextRid
-        nextRid += 1
-        var request: [String: Any] = ["rid": rid, "op": "resolve", "id": id]
-        if let clients { request["clients"] = clients }
-        if let maxHeight { request["max_height"] = maxHeight }
-        var line = try JSONSerialization.data(withJSONObject: request)
-        line.append(UInt8(ascii: "\n"))
-
-        let data = try await enqueue(rid, line)
-        do {
-            return try JSONDecoder().decode(Resolved.self, from: data)
-        } catch {
-            throw WorkerError.failed("bad response: \(error)")
+    private static func launch(executable: URL, arguments: [String], workingDirectory: URL,
+                               environment: [String: String]) throws -> WorkerConnection {
+        signal(SIGPIPE, SIG_IGN)   // a dead worker must surface as a write error, not kill the app
+        let p = Process()
+        p.executableURL = executable
+        p.arguments = arguments
+        p.currentDirectoryURL = workingDirectory
+        p.environment = environment
+        let input = Pipe(), output = Pipe(), errors = Pipe()
+        p.standardInput = input
+        p.standardOutput = output
+        p.standardError = errors
+        do { try p.run() } catch { throw WorkerError.failed("cannot start worker: \(error.localizedDescription)") }
+        let stdin = input.fileHandleForWriting
+        return WorkerConnection(input: stdin, output: output.fileHandleForReading,
+                                errors: errors.fileHandleForReading) {
+            try? stdin.close()
+            guard p.isRunning else { return }
+            let pid = p.processIdentifier
+            let ownGroup = pid > 1 && getpgid(pid) == pid   // the worker made its own group; never signal ours
+            p.terminate()
+            if ownGroup { kill(-pid, SIGKILL) }   // takes Deno and anything else it started along
         }
+    }
+    #endif
+
+    public func resolve(_ id: String, clients: [String]? = nil, maxHeight: Int? = nil, container: String? = nil) async throws -> Resolved {
+        guard VideoID.isValid(id) else { throw WorkerError.invalidID }
+        var fields: [String: Any] = ["op": "resolve", "id": id]
+        fields["clients"] = clients
+        fields["max_height"] = maxHeight
+        fields["container"] = container
+        return try await request(fields, keys: .useDefaultKeys)
+    }
+
+    /// The video's HLS stream for AVPlayer.
+    public func hls(_ id: String, clients: [String]? = nil) async throws -> HLSStream {
+        guard VideoID.isValid(id) else { throw WorkerError.invalidID }
+        var fields: [String: Any] = ["op": "hls", "id": id]
+        fields["clients"] = clients
+        return try await request(fields, keys: .useDefaultKeys)
     }
 
     public func list(_ url: YouTubeURL, first n: Int) async throws -> ListPage {
@@ -100,50 +150,30 @@ public actor WorkerClient {
     /// The first `n` (1…100) of the video's top-level comments, best first. Read-only.
     public func comments(of id: String, first n: Int) async throws -> CommentPage {
         guard VideoID.isValid(id) else { throw WorkerError.invalidID }
-        return try await commentPage(["op": "comments", "id": id, "n": n])
+        return try await request(["op": "comments", "id": id, "n": n])
     }
 
     /// The next `n` comments after a page that wasn't `done`.
     public func moreComments(cursor: Int, n: Int) async throws -> CommentPage {
-        try await commentPage(["op": "more", "cursor": cursor, "n": n])
+        try await request(["op": "more", "cursor": cursor, "n": n])
     }
 
     /// The next `n` replies to comment `id`, from the comments cursor of its first page.
     public func replies(cursor: Int, of id: String, n: Int) async throws -> ReplyPage {
-        try await commentPage(["op": "replies", "cursor": cursor, "id": id, "n": n])
+        try await request(["op": "replies", "cursor": cursor, "id": id, "n": n])
     }
 
-    private func commentPage<Page: Decodable>(_ fields: [String: Any]) async throws -> Page {
-        let rid = nextRid
-        nextRid += 1
-        var line = try JSONSerialization.data(withJSONObject: fields.merging(["rid": rid]) { $1 })
-        line.append(UInt8(ascii: "\n"))
-        let data = try await enqueue(rid, line)
-        do {
-            let decoder = JSONDecoder()
-            decoder.keyDecodingStrategy = .convertFromSnakeCase
-            return try decoder.decode(Page.self, from: data)
-        } catch {
-            throw WorkerError.failed("bad response: \(error)")
-        }
+    private func page(_ fields: [String: Any]) async throws -> ListPage {
+        let reply: ListPage = try await request(fields)
+        return reply.keepingValidEntries()
     }
 
     /// The videos the watch page suggests next, in its order.
     public func related(of id: String) async throws -> [ListedEntry] {
         guard VideoID.isValid(id) else { throw WorkerError.invalidID }
-        let rid = nextRid
-        nextRid += 1
-        var line = try JSONSerialization.data(withJSONObject: ["rid": rid, "op": "related", "id": id] as [String: Any])
-        line.append(UInt8(ascii: "\n"))
-        let data = try await enqueue(rid, line)
         struct Reply: Decodable { let videos: [ListedEntry] }
-        do {
-            let decoder = JSONDecoder()
-            decoder.keyDecodingStrategy = .convertFromSnakeCase
-            return try decoder.decode(Reply.self, from: data).videos.filter(\.hasValidID)
-        } catch {
-            throw WorkerError.failed("bad response: \(error)")
-        }
+        let reply: Reply = try await request(["op": "related", "id": id])
+        return reply.videos.filter(\.hasValidID)
     }
 
     /// Cleaned descriptions of the videos, fetched a second apart: 5 per request, so each stays well inside the
@@ -156,7 +186,7 @@ public actor WorkerClient {
         var out: [String: String] = [:]
         for start in stride(from: 0, to: ids.count, by: 5) {
             if start > 0 { try await Task.sleep(for: pause) }
-            let reply: Reply = try await commentPage(["op": "descriptions", "ids": Array(ids[start..<min(start + 5, ids.count)])])
+            let reply: Reply = try await request(["op": "descriptions", "ids": Array(ids[start..<min(start + 5, ids.count)])])
             out.merge(reply.descriptions.filter { VideoID.isValid($0.key) }) { $1 }
             if reply.stopped { return (out, true) }
         }
@@ -166,32 +196,9 @@ public actor WorkerClient {
     /// Playlists of the video's channel that may contain it; the caller checks membership.
     public func playlists(of id: String) async throws -> [ChannelPlaylist] {
         guard VideoID.isValid(id) else { throw WorkerError.invalidID }
-        let rid = nextRid
-        nextRid += 1
-        var line = try JSONSerialization.data(withJSONObject: ["rid": rid, "op": "playlists", "id": id] as [String: Any])
-        line.append(UInt8(ascii: "\n"))
-        let data = try await enqueue(rid, line)
         struct Reply: Decodable { let playlists: [ChannelPlaylist] }
-        do {
-            return try JSONDecoder().decode(Reply.self, from: data).playlists.filter { PlaylistID.isValid($0.id) }
-        } catch {
-            throw WorkerError.failed("bad response: \(error)")
-        }
-    }
-
-    private func page(_ fields: [String: Any]) async throws -> ListPage {
-        let rid = nextRid
-        nextRid += 1
-        var line = try JSONSerialization.data(withJSONObject: fields.merging(["rid": rid]) { $1 })
-        line.append(UInt8(ascii: "\n"))
-        let data = try await enqueue(rid, line)
-        do {
-            let decoder = JSONDecoder()
-            decoder.keyDecodingStrategy = .convertFromSnakeCase
-            return try decoder.decode(ListPage.self, from: data).keepingValidEntries()
-        } catch {
-            throw WorkerError.failed("bad response: \(error)")
-        }
+        let reply: Reply = try await request(["op": "playlists", "id": id], keys: .useDefaultKeys)
+        return reply.playlists.filter { PlaylistID.isValid($0.id) }
     }
 
     /// Downloads the video into `dir` as `<id>.mp4`, reporting progress as it goes. Each progress line restarts the
@@ -199,39 +206,47 @@ public actor WorkerClient {
     public func download(_ id: String, to dir: URL, maxHeight: Int? = nil,
                          progress: @escaping @Sendable (DownloadProgress) -> Void) async throws -> Downloaded {
         guard VideoID.isValid(id) else { throw WorkerError.invalidID }
-        let rid = nextRid
-        nextRid += 1
-        var request: [String: Any] = ["rid": rid, "op": "download", "id": id, "dir": dir.path]
-        if let maxHeight { request["max_height"] = maxHeight }
-        var line = try JSONSerialization.data(withJSONObject: request)
-        line.append(UInt8(ascii: "\n"))
-        progressHandlers[rid] = progress
-        defer { progressHandlers[rid] = nil }
-        let data = try await enqueue(rid, line)
+        var fields: [String: Any] = ["op": "download", "id": id, "dir": dir.path]
+        fields["max_height"] = maxHeight
+        return try await request(fields, destination: dir.appending(path: "\(id).mp4"), progress: progress)
+    }
+
+    /// Starts the worker ahead of the first request. A failed warm-up never prevents a later retry.
+    @discardableResult
+    public func warmUp() async -> Bool {
+        (try? await send(["op": "warm"])) != nil
+    }
+
+    // MARK: Request queue
+
+    private func request<Reply: Decodable>(_ fields: [String: Any],
+                                           keys: JSONDecoder.KeyDecodingStrategy = .convertFromSnakeCase,
+                                           destination: URL? = nil, progress: Progress? = nil) async throws -> Reply {
+        let data = try await send(fields, destination: destination, progress: progress)
         do {
             let decoder = JSONDecoder()
-            decoder.keyDecodingStrategy = .convertFromSnakeCase
-            return try decoder.decode(Downloaded.self, from: data)
+            decoder.keyDecodingStrategy = keys
+            return try decoder.decode(Reply.self, from: data)
         } catch {
             throw WorkerError.failed("bad response: \(error)")
         }
     }
 
-    /// Starts the worker and loads yt-dlp and Deno ahead of the first real request. Errors are ignored.
-    public func warmUp() async {
+    private func encode(_ fields: [String: Any]) throws -> (Int, Data) {
         let rid = nextRid
         nextRid += 1
-        guard var line = try? JSONSerialization.data(withJSONObject: ["rid": rid, "op": "warm"] as [String: Any]) else { return }
+        var line = try JSONSerialization.data(withJSONObject: fields.merging(["rid": rid]) { $1 })
         line.append(UInt8(ascii: "\n"))
-        _ = try? await enqueue(rid, line)
+        return (rid, line)
     }
 
-    private func enqueue(_ rid: Int, _ line: Data) async throws -> Data {
+    private func send(_ fields: [String: Any], destination: URL? = nil, progress: Progress? = nil) async throws -> Data {
         try Task.checkCancellation()
+        let (rid, line) = try encode(fields)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                pending[rid] = continuation
-                queue.append((rid, line))
+                queue.append(Request(rid: rid, line: line, destination: destination,
+                                     continuation: continuation, progress: progress))
                 sendNext()
             }
         } onCancel: {
@@ -239,193 +254,172 @@ public actor WorkerClient {
         }
     }
 
-    /// A queued request is dropped. A download already sent is stopped in the worker: the cancel line goes straight to
-    /// stdin, past the parallel cap, and the caller gets `CancellationError` without waiting for the worker's reply.
+    /// Release the caller immediately. A sent request still occupies a worker slot until its reply or
+    /// timeout. In particular a download may still be cleaning up files after the cancel acknowledgement.
     private func cancel(_ rid: Int) {
-        if queue.contains(where: { $0.rid == rid }) { return cancelQueued(rid) }
-        guard progressHandlers[rid] != nil, inFlight[rid] != nil, let continuation = pending.removeValue(forKey: rid) else { return }
-        let cancelRid = nextRid
-        nextRid += 1
-        droppedReplies.formUnion([rid, cancelRid])
-        if var line = try? JSONSerialization.data(withJSONObject: ["rid": cancelRid, "op": "cancel", "target": rid] as [String: Any]) {
-            line.append(UInt8(ascii: "\n"))
-            try? stdin?.write(contentsOf: line)
+        if let index = queue.firstIndex(where: { $0.rid == rid }) {
+            queue.remove(at: index).continuation?.resume(throwing: CancellationError())
+            return
         }
+        guard let continuation = inFlight[rid]?.continuation else { return }
+        inFlight[rid]?.continuation = nil
+        inFlight[rid]?.progress = nil
         continuation.resume(throwing: CancellationError())
-        finished(rid)
+        guard inFlight[rid]?.destination != nil else { return }
+        do {
+            let (_, line) = try encode(["op": "cancel", "target": rid])
+            try connection?.input.write(contentsOf: line)
+        } catch {
+            failConnection()
+            sendNext()
+        }
     }
 
-    /// Drops a request that is still waiting its turn. One already sent runs to its end and its result is ignored.
-    private func cancelQueued(_ rid: Int) {
-        guard let i = queue.firstIndex(where: { $0.rid == rid }) else { return }
-        queue.remove(at: i)
-        pending.removeValue(forKey: rid)?.resume(throwing: CancellationError())
-    }
-
-    /// Sends the oldest queued requests while fewer than `parallel` are in flight, and starts their timeouts.
     private func sendNext() {
         while inFlight.count < parallel, !queue.isEmpty {
-            let (rid, line) = queue.removeFirst()
+            guard let index = queue.firstIndex(where: { request in
+                guard let destination = request.destination else { return true }
+                return !inFlight.values.contains { $0.destination == destination }
+            }) else { return }
+            let request = queue.remove(at: index)
             do {
                 try startIfNeeded()
-                try stdin?.write(contentsOf: line)
+                try connection?.input.write(contentsOf: request.line)
+                inFlight[request.rid] = request
+                startTimer(request.rid, responded ? timeout : firstTimeout)
             } catch let error as WorkerError {
-                pending.removeValue(forKey: rid)?.resume(throwing: error)
-                continue
+                request.continuation?.resume(throwing: error)
             } catch {
-                pending.removeValue(forKey: rid)?.resume(throwing: WorkerError.crashed)
-                stop()
-                continue
+                request.continuation?.resume(throwing: WorkerError.crashed)
+                failConnection()
             }
-            startTimer(rid, responded ? timeout : firstTimeout)
         }
     }
 
-    /// (Re)starts the request's timeout.
     private func startTimer(_ rid: Int, _ timeout: Duration) {
-        inFlight[rid]?.cancel()
-        inFlight[rid] = Task { [weak self] in
+        inFlight[rid]?.timer?.cancel()
+        inFlight[rid]?.timer = Task { [weak self] in
             guard (try? await Task.sleep(for: timeout)) != nil else { return }
             await self?.timedOut(rid)
         }
     }
 
-    private func finished(_ rid: Int) {
-        guard let timer = inFlight.removeValue(forKey: rid) else { return }
-        timer.cancel()
-        sendNext()
-    }
-
     public func shutdown() {
-        stop()
-        failAll(.crashed)
+        failConnection()
+        let queued = queue
+        queue.removeAll()
+        for request in queued { request.continuation?.resume(throwing: WorkerError.crashed) }
     }
 
-    // MARK: Process
+    // MARK: Connection
 
     private func startIfNeeded() throws {
-        guard process == nil else { return }
-        signal(SIGPIPE, SIG_IGN)   // a dead worker must surface as a write error, not kill the app
-        let p = Process()
-        p.executableURL = executable
-        p.arguments = arguments
-        p.currentDirectoryURL = workingDirectory
-        p.environment = environment
-        let input = Pipe(), output = Pipe(), errors = Pipe()
-        p.standardInput = input
-        p.standardOutput = output
-        p.standardError = errors
-        do { try p.run() } catch { throw WorkerError.failed("cannot start worker: \(error.localizedDescription)") }
-
+        guard connection == nil else { return }
+        let c = try connect()
         generation += 1
         let gen = generation
-        process = p
+        connection = c
         responded = false
-        stdin = input.fileHandleForWriting
         // Reads happen on Dispatch (readabilityHandler), not in the Swift concurrency pool: FileHandle.bytes
         // blocks pool threads, and a few workers' readers were enough to starve every actor.
-        let lines = Self.lines(of: output.fileHandleForReading)
+        let lines = Self.lines(of: c.output)
         Task { [weak self] in
-            for await line in lines { await self?.receive(line) }
+            for await line in lines { await self?.receive(line, from: gen) }
             await self?.ended(gen)
         }
-        let errorLines = Self.lines(of: errors.fileHandleForReading)
+        guard let errors = c.errors else { return }
+        let errorLines = Self.lines(of: errors)
         Task.detached {
-            for await line in errorLines {
-                Self.log.debug("\(line, privacy: .public)")
+            for await data in errorLines {
+                let line = String(decoding: data, as: UTF8.self)
+                Self.log.debug("\(line)")
                 if Self.debugEcho { FileHandle.standardError.write(Data("worker: \(line)\n".utf8)) }
             }
         }
     }
 
-    /// The handle's output split into lines, in order; finishes at EOF.
-    private static func lines(of handle: FileHandle) -> AsyncStream<String> {
+    /// Scan only new bytes. A large listing can span many chunks, including a split UTF-8 character.
+    private static func lines(of handle: FileHandle) -> AsyncStream<Data> {
         AsyncStream { continuation in
             let pending = LineBuffer()
             handle.readabilityHandler = { h in
                 let chunk = h.availableData
                 guard !chunk.isEmpty else {
                     h.readabilityHandler = nil
-                    if !pending.data.isEmpty { continuation.yield(String(decoding: pending.data, as: UTF8.self)) }
+                    if !pending.data.isEmpty { continuation.yield(pending.data) }
                     continuation.finish()
                     return
                 }
-                pending.data.append(chunk)
-                while let nl = pending.data.firstIndex(of: UInt8(ascii: "\n")) {
-                    continuation.yield(String(decoding: pending.data[pending.data.startIndex..<nl], as: UTF8.self))
-                    pending.data.removeSubrange(pending.data.startIndex...nl)
+                var remainder = chunk[...]
+                while let newline = remainder.firstIndex(of: UInt8(ascii: "\n")) {
+                    pending.data.append(remainder[..<newline])
+                    continuation.yield(pending.data)
+                    pending.data = Data()
+                    remainder = remainder[remainder.index(after: newline)...]
                 }
+                pending.data.append(remainder)
             }
         }
     }
 
-    /// Bytes after the last newline. Only touched from one handle's readabilityHandler, which runs serially.
+    /// Only touched by a single handle's serial readability handler.
     private final class LineBuffer: @unchecked Sendable { var data = Data() }
 
-    private func stop() {
-        try? stdin?.close()
-        if let process, process.isRunning {
-            let pid = process.processIdentifier
-            let ownGroup = pid > 1 && getpgid(pid) == pid   // the worker made its own group; never signal ours
-            process.terminate()
-            if ownGroup { kill(-pid, SIGKILL) }   // takes Deno and anything else it started along
-        }
-        process = nil
-        stdin = nil
-        generation += 1
+    private struct Header: Decodable {
+        let rid: Int?
+        let ok: Bool?
+        let error: String?
+        let event: String?
     }
 
-    private struct Header: Decodable { let rid: Int; let ok: Bool?; let error: String?; let event: String? }
-
-    private func receive(_ line: String) {
-        let data = Data(line.utf8)
-        let header = try? JSONDecoder().decode(Header.self, from: data)
-        if let header, header.event == "progress" {
-            guard pending[header.rid] != nil, inFlight[header.rid] != nil else { return }
-            responded = true
-            startTimer(header.rid, timeout)   // a download that makes progress isn't stuck
-            if let p = try? JSONDecoder().decode(DownloadProgress.self, from: data) { progressHandlers[header.rid]?(p) }
+    private func receive(_ data: Data, from gen: Int) {
+        guard gen == generation else { return }
+        guard let header = try? JSONDecoder().decode(Header.self, from: data) else {
+            Self.log.error("worker sent an unexpected line")
             return
         }
-        if let header, droppedReplies.remove(header.rid) != nil { return }
-        guard let header, let continuation = pending.removeValue(forKey: header.rid) else {
-            if !line.contains("\"ready\"") { Self.log.error("worker sent an unexpected line") }
-            return
-        }
+        // Ready notifications, cancel acknowledgements and late replies have no matching request.
+        guard let rid = header.rid, inFlight[rid] != nil else { return }
         responded = true
-        defer { finished(header.rid) }
-        guard header.ok == true else { return continuation.resume(throwing: WorkerError.failed(header.error ?? "unknown error")) }
-        continuation.resume(returning: data)
-    }
-
-    private func ended(_ gen: Int) {
-        guard gen == generation else { return }   // an old process; its requests were already failed
-        process = nil
-        stdin = nil
-        failAll(.crashed)
-    }
-
-    /// A request took too long: the worker is stuck, so replace it and carry on with the queue. The other
-    /// requests in flight die with the process.
-    private func timedOut(_ rid: Int) {
-        guard inFlight[rid] != nil, let continuation = pending.removeValue(forKey: rid) else { return }
-        continuation.resume(throwing: WorkerError.timedOut)
-        stop()
-        let others = inFlight
-        inFlight = [:]
-        for (other, timer) in others where other != rid {
-            timer.cancel()
-            pending.removeValue(forKey: other)?.resume(throwing: WorkerError.crashed)
+        if header.event == "progress" {
+            guard let report = inFlight[rid]?.progress,
+                  let progress = try? JSONDecoder().decode(DownloadProgress.self, from: data) else { return }
+            startTimer(rid, timeout)
+            report(progress)
+            return
+        }
+        guard let request = inFlight.removeValue(forKey: rid) else { return }
+        request.timer?.cancel()
+        if header.ok == true {
+            request.continuation?.resume(returning: data)
+        } else {
+            request.continuation?.resume(throwing: WorkerError.failed(header.error ?? "unknown error"))
         }
         sendNext()
     }
 
-    private func failAll(_ error: WorkerError) {
-        let all = pending
-        pending = [:]
-        queue = []
-        for timer in inFlight.values { timer.cancel() }
-        inFlight = [:]
-        for c in all.values { c.resume(throwing: error) }
+    private func ended(_ gen: Int) {
+        guard gen == generation else { return }
+        failConnection()
+        sendNext()
+    }
+
+    private func timedOut(_ rid: Int) {
+        guard !Task.isCancelled, inFlight[rid] != nil else { return }
+        failConnection(timeout: rid)
+        sendNext()
+    }
+
+    /// Only requests sent to this worker die with it. Queued work can run on a fresh connection.
+    private func failConnection(timeout: Int? = nil) {
+        generation += 1
+        connection?.stop()
+        connection = nil
+        let sent = inFlight
+        inFlight.removeAll()
+        for (rid, request) in sent {
+            request.timer?.cancel()
+            request.continuation?.resume(throwing: rid == timeout ? WorkerError.timedOut : WorkerError.crashed)
+        }
     }
 }

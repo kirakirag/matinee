@@ -22,11 +22,16 @@ public enum VectorSimilarity {
     /// Mean of the 3 best cosines to the history and to the dislikes (absent without dislikes), before z-scoring.
     static func scores(history: [[Double]], candidates: [(String, [Double])], disliked: [[Double]])
         -> (liked: [String: Double], disliked: [String: Double]) {
-        guard !history.isEmpty, let dimension = candidates.first?.1.count else { return ([:], [:]) }
+        // A model upgrade can leave cached vectors of a different width. Only compare like dimensions.
+        guard let dimension = candidates.first(where: { !$0.1.isEmpty })?.1.count else { return ([:], [:]) }
+        func usable(_ v: [Double]) -> Bool { v.count == dimension && v.allSatisfy(\.isFinite) }
+        let history = history.filter(usable)
+        let candidates = candidates.filter { usable($0.1) }
+        guard !history.isEmpty, !candidates.isEmpty else { return ([:], [:]) }
         var mean = [Double](repeating: 0, count: dimension)
         for (_, v) in candidates { for i in 0..<dimension { mean[i] += v[i] / Double(candidates.count) } }
         let pastUnits = history.map { unit($0, minus: mean) }
-        let dislikedUnits = disliked.map { unit($0, minus: mean) }
+        let dislikedUnits = disliked.filter(usable).map { unit($0, minus: mean) }
         var liked: [String: Double] = [:], unliked: [String: Double] = [:]
         for (id, v) in candidates {
             let u = unit(v, minus: mean)
@@ -38,8 +43,25 @@ public enum VectorSimilarity {
 
     /// The mean of the 3 best cosines (unit vectors).
     private static func bestMatches(_ u: [Double], in units: [[Double]]) -> Double {
-        let best = units.map { p in zip(p, u).reduce(0) { $0 + $1.0 * $1.1 } }.sorted(by: >).prefix(3)
-        return best.reduce(0, +) / Double(best.count)
+        // Keep only the best three instead of allocating and sorting a score for every watch, per candidate.
+        var first = -Double.infinity, second = first, third = first
+        for p in units {
+            var score = 0.0
+            for i in u.indices { score += p[i] * u[i] }
+            if score > first {
+                third = second
+                second = first
+                first = score
+            } else if score > second {
+                third = second
+                second = score
+            } else if score > third {
+                third = score
+            }
+        }
+        if units.count == 1 { return first }
+        if units.count == 2 { return (first + second) / 2 }
+        return (first + second + third) / 3
     }
 
     static func zScores(_ values: [String: Double]) -> [String: Double] {

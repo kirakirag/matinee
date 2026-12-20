@@ -6,10 +6,11 @@
 # bundle with their dependencies, space-separated).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source Scripts/build-common.sh
 
 MPV_VERSION=0.42.0
 MPV_ROOT=/opt/homebrew/opt/mpv
-OUT=Matinee/Matinee/Mpv.bundle/lib
+BUNDLE=Matinee/Matinee/Mpv.bundle
 
 # `pkg-config --modversion mpv` reports the client API version (2.x), so ask the player itself.
 if [ -z "${MPV_LIB:-}" ]; then
@@ -20,10 +21,12 @@ if [ -z "${MPV_LIB:-}" ]; then
     fi
 fi
 
-rm -rf "$OUT"
-# Homebrew's libmpv can't draw into the app's view: drop what build_mpv.sh adds, so the app uses OpenGL.
-[ -n "${MPV_LIB:-}" ] || rm -rf "$OUT/../macvk-wid" "$OUT/../vulkan"
+stage_directory "$BUNDLE/lib"
 mkdir -p "$OUT"
+
+target_warnings() {
+    otool -l "$@" | awk -v target="$MACOSX_DEPLOYMENT_TARGET" -f Scripts/macos-targets.awk
+}
 
 # Walk the dependency closure; each library is copied once, named after its install name.
 read -r -a extra <<< "${EXTRA_LIBS:-}"
@@ -34,7 +37,11 @@ while [ ${#queue[@]} -gt 0 ]; do
     name=$(basename "$path")
     [ -e "$OUT/$name" ] && continue
     real=$(realpath "$path")
-    cp "$real" "$OUT/$name"
+    if [ "${MATINEE_MPV_COMPAT:-}" = 1 ] && [ -n "$(target_warnings "$real")" ]; then
+        bash Scripts/rebuild_mpv_dependency.sh "$real" "$OUT/$name"
+    else
+        cp "$real" "$OUT/$name"
+    fi
     chmod u+w "$OUT/$name"
     while read -r dep; do
         queue+=("$dep")
@@ -79,4 +86,12 @@ for lib in "$OUT"/*.dylib; do
         esac
     done
 done
-echo "$(ls "$OUT" | wc -l | tr -d ' ') libraries, none reference /opt/homebrew"
+if [ "${MATINEE_MPV_COMPAT:-}" = 1 ]; then
+    warnings=$(target_warnings "$OUT"/*.dylib)
+    [ -z "$warnings" ] || { echo "$warnings" >&2; exit 1; }
+fi
+
+publish_directory
+# Homebrew's libmpv can't draw into the app's view. Drop the Metal marker for the OpenGL fallback.
+[ -n "${MPV_LIB:-}" ] || rm -rf "$BUNDLE/macvk-wid" "$BUNDLE/vulkan"
+echo "$(ls "$BUNDLE/lib" | wc -l | tr -d ' ') libraries, none reference /opt/homebrew"

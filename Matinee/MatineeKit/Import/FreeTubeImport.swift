@@ -27,29 +27,38 @@ public enum FreeTubeImport {
                                    thumbnailURL: (sub["thumbnail"] as? String).flatMap(URL.init(string:)), subscribedAt: now)
         }
 
-        var entries: [HistoryEntry] = []
+        var entries: [String: HistoryEntry] = [:]
+        var undated: Set<String> = []
         for r in h.records {
             guard let videoId = r["videoId"] as? String, VideoID.isValid(videoId) else {
                 report.skippedHistory += 1
                 continue
             }
             // Only plausible lengths (a huge value would trap in Int(); a negative one would break the clamp).
-            let length = number(r["lengthSeconds"]).flatMap { $0 > 0 && $0 < 1_000_000 ? Int($0) : nil }
-            var position = max(0, number(r["watchProgress"]) ?? 0)
+            let length = number(r["lengthSeconds"]).flatMap { $0 >= 1 && $0 < 1_000_000 ? Int($0) : nil }
+            var position = number(r["watchProgress"]).flatMap { (0..<1_000_000).contains($0) ? $0 : nil } ?? 0
             if let length { position = min(position, Double(length)) }
-            entries.append(HistoryEntry(
+            let watched = date(r["timeWatched"])
+            if let previous = entries[videoId], !undated.contains(videoId),
+               watched == nil || previous.watchedAt >= (watched ?? .distantPast) { continue }
+            if watched == nil { undated.insert(videoId) } else { undated.remove(videoId) }
+            entries[videoId] = HistoryEntry(
                 videoId: videoId, title: r["title"] as? String ?? "Untitled",
-                channelId: r["authorId"] as? String, channelName: r["author"] as? String ?? "",
-                lengthSeconds: length, publishedAt: number(r["published"]).map { Date(timeIntervalSince1970: $0 / 1000) },
-                watchedAt: number(r["timeWatched"]).map { Date(timeIntervalSince1970: $0 / 1000) } ?? now,
-                positionSeconds: position))
+                channelId: (r["authorId"] as? String).flatMap { ChannelID.isValid($0) ? $0 : nil },
+                channelName: r["author"] as? String ?? "", lengthSeconds: length,
+                publishedAt: date(r["published"]), watchedAt: watched ?? now, positionSeconds: position)
         }
 
-        try store.upsert(Array(channels.values))
-        try store.upsert(entries)
-        report.channels = channels.count
-        report.history = Set(entries.map(\.videoId)).count
+        let saved = try store.importFreeTube(channels: Array(channels.values), history: Array(entries.values), undated: undated)
+        report.channels = saved.channels
+        report.history = saved.history
+        report.skippedHistory += entries.count - saved.history
         return report
+    }
+
+    private static func date(_ value: Any?) -> Date? {
+        guard let ms = number(value), (0..<253_402_300_800_000).contains(ms) else { return nil }
+        return Date(timeIntervalSince1970: ms / 1_000)
     }
 
     /// A JSON number (not a bool, not a string).

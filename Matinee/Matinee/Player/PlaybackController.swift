@@ -361,7 +361,6 @@ import os
         player.stop()
         player.play()   // mpv keeps the pause state across loadfile, so a dismiss or Space during resolving survives
         openTask = Task { await run(item, token) }
-        loadSegments(for: item.videoId)
         if panelVisible { loadPanel() }
         syncHeadTracking()
     }
@@ -644,7 +643,7 @@ import os
         lastSave = .now
         let entry = HistoryEntry(videoId: item.videoId, title: item.title, channelId: item.channelId, channelName: item.channelName,
                                  lengthSeconds: item.lengthSeconds ?? duration.map { Int($0) }, publishedAt: item.publishedAt, watchedAt: .now, positionSeconds: position)
-        do { try store.upsert([entry]) } catch { logger.error("history save failed: \(error.localizedDescription, privacy: .public)") }
+        do { try store.recordPlayback(entry) } catch { logger.error("history save failed: \(error.localizedDescription, privacy: .private)") }
     }
 
     /// Leaving the current video (another one, closing, quitting, its end): tells `onWatched` if it was watched to the end.
@@ -664,7 +663,9 @@ import os
 
     /// `start` overrides the item's `startAt` and the history's resume position (a quality change reloads where it was).
     private func run(_ item: Item, _ token: Int, start: Double? = nil) async {
+        guard session.isCurrent(token), !Task.isCancelled else { return }
         let file = localFile(for: item)
+        if start == nil { loadSegments(for: item.videoId, preferCached: file != nil) }
         hasSavedCopy = file != nil
         if file != nil, savedSubtitles.isEmpty {
             savedSubtitles = SubtitleStore.saved(videoId: item.videoId, in: DownloadFiles.directory)
@@ -744,7 +745,7 @@ import os
     /// link's metadata from the download row.
     private func localFile(for item: Item) -> URL? {
         guard let d = try? store.download(videoId: item.videoId),
-              let file = LocalCopy.file(for: d, exists: { FileManager.default.fileExists(atPath: $0.path) }) else { return nil }
+              let file = LocalCopy.file(for: d) else { return nil }
         if var current = self.item, current.videoId == d.videoId, current.title.isEmpty {
             current.title = d.title
             current.channelName = d.channelName
@@ -950,7 +951,7 @@ import os
     // MARK: SponsorBlock
 
     /// Fetches segments alongside the resolve; a quality change keeps the video, so it keeps them too.
-    private func loadSegments(for videoId: String) {
+    private func loadSegments(for videoId: String, preferCached: Bool) {
         segmentsTask?.cancel()
         skipper = nil
         noticeTask?.cancel()
@@ -958,7 +959,7 @@ import os
         skipNoticeShown = false
         guard let sponsorBlock else { return }
         segmentsTask = Task {
-            let segments = await sponsorBlock.segments(for: videoId)
+            let segments = await sponsorBlock.segments(for: videoId, preferCached: preferCached)
             guard !Task.isCancelled, item?.videoId == videoId else { return }
             skipper = SponsorSkipper(segments: segments, enabled: SponsorBlock.enabledCategories(.standard))
         }

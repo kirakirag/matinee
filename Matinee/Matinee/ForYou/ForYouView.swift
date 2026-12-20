@@ -13,11 +13,13 @@ struct ForYouView: View {
     @AppStorage("dearrowThumbnails") private var dearrowThumbnails = true
     @State private var selection: String?
     @State private var listFocus = 0
+    @Environment(\.titleBarLeading) private var titleBarLeading
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text("For You").font(.title2.weight(.semibold))
+                    .padding(.leading, titleBarLeading)
                 Spacer()
                 if model.isLoading {
                     ProgressView().controlSize(.small)

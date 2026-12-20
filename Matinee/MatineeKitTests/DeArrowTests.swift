@@ -4,7 +4,7 @@ import Testing
 import MatineeKit
 
 private func fixtureData() throws -> Data {
-    try Data(contentsOf: URL(filePath: #filePath).deletingLastPathComponent().appending(path: "Fixtures/branding_prefix.json"))
+    try Data(contentsOf: testFixture("branding_prefix.json"))
 }
 
 private actor Counter {

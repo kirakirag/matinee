@@ -8,32 +8,34 @@ public enum TakeoutHistory {
     public struct NotTakeout: Error {}
 
     public static func parse(_ data: Data) throws -> [HistoryEntry] {
-        guard let items = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { throw NotTakeout() }
+        guard let items = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+              items.isEmpty || items.contains(where: { $0["header"] is String && $0["time"] is String })
+        else { throw NotTakeout() }
+        let seconds = ISO8601DateFormatter()
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         var latest: [String: HistoryEntry] = [:]
         for item in items {
             guard item["header"] as? String == "YouTube",
                   !((item["details"] as? [[String: Any]])?.contains { ($0["name"] as? String)?.contains("Ads") == true } ?? false),
                   let link = (item["titleUrl"] as? String).flatMap(URLComponents.init(string:)),
-                  link.host?.hasSuffix("youtube.com") == true, link.host != "music.youtube.com", link.path == "/watch",
+                  let scheme = link.scheme?.lowercased(), scheme == "https" || scheme == "http",
+                  let host = link.host?.lowercased(), ["youtube.com", "www.youtube.com", "m.youtube.com"].contains(host),
+                  link.path == "/watch",
                   let id = link.queryItems?.first(where: { $0.name == "v" })?.value, VideoID.isValid(id),
-                  let time = (item["time"] as? String).flatMap(date) else { continue }
+                  let timestamp = item["time"] as? String,
+                  let time = fractional.date(from: timestamp) ?? seconds.date(from: timestamp) else { continue }
+            if let seen = latest[id], seen.watchedAt >= time { continue }
             var title = item["title"] as? String ?? ""
             if title.hasPrefix("Watched ") { title.removeFirst("Watched ".count) }
             let channel = (item["subtitles"] as? [[String: Any]])?.first
             let channelId = (channel?["url"] as? String).flatMap { URL(string: $0)?.lastPathComponent }.flatMap {
                 ChannelID.isValid($0) ? $0 : nil
             }
-            if let seen = latest[id], seen.watchedAt >= time { continue }
             latest[id] = HistoryEntry(videoId: id, title: title, channelId: channelId,
                                       channelName: channel?["name"] as? String ?? "", lengthSeconds: nil,
                                       publishedAt: nil, watchedAt: time, positionSeconds: 0)
         }
         return latest.values.sorted { $0.watchedAt > $1.watchedAt }
-    }
-
-    private static func date(_ s: String) -> Date? {
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return fractional.date(from: s) ?? ISO8601DateFormatter().date(from: s)
     }
 }

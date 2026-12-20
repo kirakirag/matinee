@@ -113,3 +113,16 @@ private func segmentsJSON(_ id: String) -> Data {
     #expect(await slow.segments(for: "abcdefghijk") == [])
     #expect(ContinuousClock.now - started < .seconds(2))   // two 200 ms timeouts, not the 10 s fetch; slack for a loaded machine
 }
+
+@Test func savedVideosUseDownloadedSegmentsWithoutARequest() async throws {
+    let store = try Store.inMemory()
+    let saved = [seg("sponsor", 1, 5, "old")]
+    try store.saveSegments(saved, videoId: vid, fetchedAt: .now)
+    try store.saveSegments([], videoId: "zzzzzzzzzzz", fetchedAt: .now)
+    let service = SponsorBlockService(store: store) { _ in
+        Issue.record("A downloaded result shouldn't wait on the network")
+        return Data("[]".utf8)
+    }
+    #expect(await service.segments(for: vid, preferCached: true) == saved)
+    #expect(await service.segments(for: "zzzzzzzzzzz", preferCached: true) == [])
+}

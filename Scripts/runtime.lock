@@ -4,6 +4,12 @@ PYTHON_URL=https://github.com/astral-sh/python-build-standalone/releases/downloa
 PYTHON_SHA256=d48c41b0e03bb060c3a87e18b00e4b1947671fb0286fa6c9066e1637f40c82c8
 # denoland/deno v2.9.9, deno-aarch64-apple-darwin.zip.sha256sum
 DENO_VERSION=2.9.9
-DENO_URL=https://github.com/denoland/deno/releases/download/v2.9.9/deno-aarch64-apple-darwin.zip
+DENO_URL=https://github.com/denoland/deno/releases/download/v$DENO_VERSION/deno-aarch64-apple-darwin.zip
 DENO_SHA256=09a92f9c78ae8f6215631156dd5585f038aa81f9e20d185d6f8a7dcfe925e17f
-YTDLP_VERSION=2026.12.12
+# BeeWare Python-Apple-support 3.13-b19, GitHub release asset digest.
+PYTHON_IOS_URL=https://github.com/beeware/Python-Apple-support/releases/download/3.13-b19/Python-3.13-iOS-support.b19.tar.gz
+PYTHON_IOS_SHA256=f1d27dc103e12726381d23e564dca490ebd5ded1ef3d207dce8cdd2deff1dbb7
+# Use versions and wheel hashes from runtime-requirements.txt. Only charset_normalizer needs
+# a different wheel on iOS (PyPI's pure Python py3-none-any build of 3.5.3).
+IOS_PROJECTS=(yt_dlp yt_dlp_ejs requests urllib3 certifi idna charset_normalizer)
+IOS_CHARSET_NORMALIZER_SHA256=96e268b0cbda016ac519513294fcd17032264085b600abaac58b93049477e132

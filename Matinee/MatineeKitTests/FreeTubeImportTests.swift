@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-import MatineeKit
+@testable import MatineeKit
 
 private func lines(_ s: String...) -> Data { Data(s.joined(separator: "\n").utf8) }
 
@@ -88,4 +88,46 @@ private let profiles = lines(
     #expect(byId["aaaaaaaaaaa"]?.lengthSeconds == nil)
     #expect(byId["bbbbbbbbbbb"]?.lengthSeconds == nil)
     #expect(byId["bbbbbbbbbbb"]?.positionSeconds == 30)
+}
+
+@Test func freeTubeImportRespectsNewerLocalEditsAndDeletions() throws {
+    let store = try Store.inMemory()
+    let existing = Channel(id: chanA, name: "Local", thumbnailURL: nil, subscribedAt: .distantPast)
+    let watched = HistoryEntry(videoId: "aaaaaaaaaaa", title: "Local", channelId: nil, channelName: "",
+                               lengthSeconds: nil, publishedAt: nil, watchedAt: Date(timeIntervalSince1970: 1_800_000_000),
+                               positionSeconds: 54)
+    try store.upsert([existing])
+    try store.recordPlayback(watched)
+    try store.deleteHistory(videoId: "bbbbbbbbbbb")
+    let history = lines(historyLine(watched.id), historyLine("bbbbbbbbbbb"),
+                        #"{"_id":"undated","videoId":"ccccccccccc","authorId":"","watchProgress":1e30}"#)
+    let report = try FreeTubeImport.run(profiles: profiles, history: history, into: store)
+    #expect(report == ImportReport(channels: 1, history: 1, skippedHistory: 2, badLines: 0))
+    #expect(try store.subscriptions().contains(existing))
+    #expect(try store.historyEntry(videoId: watched.id) == watched)
+    #expect(try store.historyEntry(videoId: "bbbbbbbbbbb") == nil)
+    let undated = try #require(try store.historyEntry(videoId: "ccccccccccc"))
+    #expect(undated.channelId == nil && undated.positionSeconds == 0)
+    let before = try store.syncSnapshot(exportedAt: .distantPast)
+    let repeated = try FreeTubeImport.run(profiles: profiles, history: history, into: store)
+    #expect(repeated.channels == 0 && repeated.history == 0)
+    #expect(try store.syncSnapshot(exportedAt: .distantPast) == before)
+    try before.validate()
+}
+
+@Test func failedFreeTubeImportRollsBackChannelsAndHistoryTogether() throws {
+    let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appending(path: "library.sqlite")
+    let store = try Store(path: url)
+    let db = try SQLite(path: url.path)
+    try db.execute("""
+        CREATE TRIGGER prevent_insert BEFORE INSERT ON history
+        BEGIN SELECT RAISE(ABORT, 'no space'); END
+        """)
+    #expect(throws: SQLiteError.self) {
+        try FreeTubeImport.run(profiles: profiles, history: lines(historyLine("aaaaaaaaaaa")), into: store)
+    }
+    #expect(try store.subscriptions().isEmpty)
+    #expect(try store.history().isEmpty)
 }

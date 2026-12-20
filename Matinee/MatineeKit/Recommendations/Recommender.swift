@@ -1,6 +1,6 @@
 import Foundation
 
-/// Ranks the videos suggested next to recent watches into one list, on the Mac: YouTube only ever sees which watch
+/// Ranks the videos suggested next to recent watches into one list on device. YouTube only sees which watch
 /// pages were fetched, never the combined profile.
 public enum Recommender {
     /// How much each older watch counts, relative to the one after it.
@@ -31,13 +31,16 @@ public enum Recommender {
                             subscribed: Set<String>, affinity: [String: Double] = [:], affinityWeight: Double = affinityWeight,
                             channelWatches: [String: Int] = [:], hiddenVideos: Set<String> = [],
                             hiddenChannels: Set<String> = [], limit: Int = 100) -> [ListedEntry] {
-        let excluded = watched.union(seeds.map(\.videoId)).union(hiddenVideos)
+        // A large Takeout export can contain hundreds of thousands of IDs. Keep this set small
+        // because we re-rank as each list arrives.
+        let excluded = hiddenVideos.union(seeds.map(\.videoId))
         var score: [String: Double] = [:]
         var entry: [String: ListedEntry] = [:]
         var order: [String] = []   // first appearance, for stable ties
         for (i, seed) in seeds.enumerated() {
             let weight = pow(recency, Double(i))
-            for (position, e) in seed.related.enumerated() where e.kind == .video && e.hasValidID && !excluded.contains(e.id)
+            for (position, e) in seed.related.enumerated() where e.kind == .video && e.hasValidID
+                && !watched.contains(e.id) && !excluded.contains(e.id)
                 && !(e.channelId.map(hiddenChannels.contains) ?? false) {
                 if entry[e.id] == nil { entry[e.id] = e; order.append(e.id) }
                 score[e.id, default: 0] += weight / Double(1 + position)

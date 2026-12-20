@@ -17,6 +17,7 @@ struct SearchView: View {
     /// True from the field taking focus until a search runs or focus moves to the results.
     @State private var suggesting = false
     @State private var visible = false
+    @Environment(\.titleBarLeading) private var titleBarLeading
     /// The last `searchFocusRequest` acted on; a newer one is handled on appearing if it came while hidden.
     @State private var seenFocusRequest = 0
     @FocusState private var fieldFocused: Bool
@@ -29,6 +30,7 @@ struct SearchView: View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {
                 TextField("Search YouTube", text: $model.query)
+                    .padding(.leading, titleBarLeading)
                     .textFieldStyle(.roundedBorder)
                     .focused($fieldFocused)
                     .onSubmit { submit() }

@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 FFMPEG_VERSION=9.1
 FFMPEG=/opt/homebrew/opt/ffmpeg/bin/ffmpeg
 LIB=Matinee/Matinee/Mpv.bundle/lib
-OUT=Matinee/Matinee/Mpv.bundle/bin/ffmpeg
+DEST=Matinee/Matinee/Mpv.bundle/bin/ffmpeg
 IDENTITY=${1:--}
 
 installed=$("$FFMPEG" -version | awk 'NR==1 { print $3 }')
@@ -18,9 +18,12 @@ if [ "$installed" != "$FFMPEG_VERSION" ]; then
 fi
 [ -d "$LIB" ] || { echo "$LIB is missing: run Scripts/bundle_mpv.sh first." >&2; exit 1; }
 
-mkdir -p "$(dirname "$OUT")"
+mkdir -p "$(dirname "$DEST")"
+stage=$(mktemp -d "$(dirname "$DEST")/.stage.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+OUT=$stage/ffmpeg
 cp "$(realpath "$FFMPEG")" "$OUT"
-chmod u+w "$OUT"
+chmod 755 "$OUT"
 
 # Its libraries are mpv's too (libavcodec, libavformat, …): point them at the bundle's copies.
 missing=""
@@ -56,4 +59,5 @@ for ref in $refs; do
     esac
 done
 # Not run here: signed to inherit the app's sandbox, it traps outside the app. The version was checked above.
-echo "$OUT: ffmpeg $FFMPEG_VERSION, no /opt/homebrew references"
+mv "$OUT" "$DEST"
+echo "$DEST: ffmpeg $FFMPEG_VERSION, no /opt/homebrew references"

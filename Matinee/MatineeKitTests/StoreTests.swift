@@ -266,7 +266,7 @@ private func playlist(_ id: String, at t: Double) -> RecentPlaylist {
     var st: OpaquePointer?
     sqlite3_prepare_v2(h2, "PRAGMA user_version", -1, &st, nil)
     #expect(sqlite3_step(st) == SQLITE_ROW)
-    #expect(sqlite3_column_int(st, 0) == 13)
+    #expect(sqlite3_column_int(st, 0) == 15)
     sqlite3_finalize(st)
     sqlite3_close(h2)
 }
@@ -308,7 +308,7 @@ private func playlist(_ id: String, at t: Double) -> RecentPlaylist {
     var st: OpaquePointer?
     sqlite3_prepare_v2(h2, "PRAGMA user_version", -1, &st, nil)
     #expect(sqlite3_step(st) == SQLITE_ROW)
-    #expect(sqlite3_column_int(st, 0) == 13)
+    #expect(sqlite3_column_int(st, 0) == 15)
     sqlite3_finalize(st)
     // replaceFeed's delete-by-channel uses the v6 index instead of scanning every channel's rows.
     var plan: OpaquePointer?

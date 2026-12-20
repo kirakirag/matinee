@@ -12,3 +12,10 @@ Mpv.bundle/
 __pycache__/
 build/
 dist/
+iOSRuntime/
+*.p12
+*.pfx
+*.mobileprovision
+*.provisionprofile
+*.ipa
+*.xcarchive/

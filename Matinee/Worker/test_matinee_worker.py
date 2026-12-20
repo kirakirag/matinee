@@ -378,6 +378,40 @@ class WorkerTests(unittest.TestCase):
         StubYDL.script = [{'formats': [video_fmt, fmts[3]], 'requested_formats': [video_fmt, fmts[3]]}]
         self.assertEqual(worker.resolve({'id': 'a' * 11})['audio_tracks'], [])
 
+    def test_hls_returns_master_playlist_and_progressive_fallback(self):
+        master = 'https://manifest.googlevideo.com/api/manifest/hls_variant/expire/1797561681/ei/x/file/index.m3u8'
+        fmts = [{'protocol': 'm3u8_native', 'vcodec': 'none', 'acodec': 'mp4a', 'manifest_url': master},
+                {'protocol': 'm3u8_native', 'vcodec': 'avc1', 'height': 1080, 'manifest_url': master},
+                {'protocol': 'm3u8_native', 'vcodec': 'vp09', 'height': 2160, 'manifest_url': master},
+                {'protocol': 'https', 'url': 'https://v/18?expire=5', 'vcodec': 'avc1', 'acodec': 'mp4a', 'height': 360},
+                {'protocol': 'https', 'url': 'https://v/22?expire=5', 'vcodec': 'avc1', 'acodec': 'mp4a', 'height': 720},
+                {'protocol': 'https', 'url': 'https://v/137', 'vcodec': 'avc1', 'acodec': 'none', 'height': 1080},
+                {'protocol': 'https', 'url': 'http://v/insecure', 'vcodec': 'avc1', 'acodec': 'mp4a', 'height': 1080}]
+        StubYDL.script = [{'title': 'T', 'channel_id': CHANNEL, 'duration': 61, 'formats': fmts}]
+        out = worker.hls_op({'id': 'a' * 11})
+        self.assertEqual((out['hls_url'], out['progressive_url'], out['expire'], out['qualities'], out['title']),
+                         (master, 'https://v/22?expire=5', 1797561681, [2160, 1080], 'T'))
+        self.assertEqual(StubYDL.made[-1].opts['format'], 'all')
+        # The visionos client alone, in one extraction.
+        self.assertEqual(StubYDL.made[-1].opts['extractor_args'], {'youtube': {'player_client': ['visionos']}})
+        # No HLS: the default clients are asked next; failing that too, the muxed stream alone, its expiry from its query.
+        made = len(StubYDL.made)
+        StubYDL.script = [{'formats': fmts[3:]}]
+        out = worker.hls_op({'id': 'a' * 11})
+        self.assertEqual((out['hls_url'], out['progressive_url'], out['expire'], out['qualities']),
+                         (None, 'https://v/22?expire=5', 5, []))
+        self.assertEqual(len(StubYDL.made) - made, 2)
+        self.assertNotIn('extractor_args', StubYDL.made[-1].opts)
+        # Clients given: those alone.
+        StubYDL.script = [{'formats': fmts}]
+        worker.hls_op({'id': 'a' * 11, 'clients': ['tv']})
+        self.assertEqual(StubYDL.made[-1].opts['extractor_args'], {'youtube': {'player_client': ['tv']}})
+        StubYDL.script = [{'formats': fmts[5:]}]
+        with self.assertRaises(ValueError):
+            worker.hls_op({'id': 'a' * 11})
+        with self.assertRaises(ValueError):
+            worker.hls_op({'id': 'bad'})
+
     def test_n_is_clamped(self):
         StubYDL.entries = staticmethod(lambda: (video(i) for i in range(300)))
         self.assertEqual(len(worker.list_op({'url': SEARCH, 'n': 1000})['entries']), 200)
@@ -464,6 +498,16 @@ class WorkerTests(unittest.TestCase):
             self.assertEqual(StubYDL.made[1].opts['format_sort'], ['res:1080', 'vcodec:vp9'])
             self.assertEqual(out, {'file': os.path.join(d, 'a' * 11 + '.mp4'), 'bytes': 100, 'title': 'Ti',
                                    'channel': 'Ch', 'channel_id': CHANNEL, 'duration': 9.0, 'subtitles': []})
+
+    def test_worker_cleanup_preserves_unrelated_files(self):
+        import tempfile
+        vid = 'a' * 11
+        with tempfile.TemporaryDirectory() as d:
+            keep = ['.mp4', '.mp4.backup', '.f137.txt', '.film.part', '.notes', '.en.srt']
+            for suffix in keep + ['.mp4.part', '.f140.m4a.part-Frag18', '.mp4.ytdl', '.f137.mp4', '.temp.mp4']:
+                open(os.path.join(d, vid + suffix), 'w').close()
+            worker.remove_partials(d, vid)
+            self.assertCountEqual(os.listdir(d), [vid + suffix for suffix in keep])
 
     def test_download_lists_the_caption_tracks(self):
         import tempfile

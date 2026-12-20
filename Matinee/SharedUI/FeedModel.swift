@@ -7,15 +7,27 @@ struct FeedRow: Identifiable, Equatable {
     let video: FeedVideo
     /// DeArrow's title when enabled and available, else the RSS title.
     let title: String
-    /// DeArrow's thumbnail when enabled and available; nil shows the placeholder.
+    /// Nil uses the channel or video placeholder.
     let thumbnail: URL?
     /// Watched fraction (0...1) when the video is in history.
     let progress: Double?
     var id: String { video.videoId }
+
+    static func make(_ videos: [FeedVideo], branding: [String: Branding], progress: [String: Double]) -> [FeedRow] {
+        let defaults = UserDefaults.standard
+        let useTitles = defaults.object(forKey: "dearrowTitles") as? Bool ?? true
+        let useThumbnails = defaults.object(forKey: "dearrowThumbnails") as? Bool ?? true
+        return videos.map { v in
+            let b = branding[v.videoId]
+            return FeedRow(video: v,
+                           title: (useTitles ? b?.title : nil) ?? v.title,
+                           thumbnail: useThumbnails ? b?.thumbnailTime.flatMap { DeArrow.thumbnailURL(videoId: v.videoId, time: $0) } : nil,
+                           progress: progress[v.videoId])
+        }
+    }
 }
 
 /// The subscription feed: cached rows first, then a background refresh, then DeArrow.
-/// Each phase replaces `rows` with a new array; `TableList` diffs it and reloads only changed rows.
 @MainActor @Observable
 final class FeedModel {
     private static let log = Logger(subsystem: "local.kirakirag.matinee", category: "Feed")
@@ -25,6 +37,7 @@ final class FeedModel {
     private let store: Store
     private let service: FeedService
     private let dearrow: DeArrowService
+    private let onContent: ((Int) -> Void)?
 
     private(set) var rows: [FeedRow] = []
     private(set) var isRefreshing = false
@@ -34,19 +47,20 @@ final class FeedModel {
     private var progress: [String: Double] = [:]
     private var branding: [String: Branding] = [:]
 
-    init(store: Store, service: FeedService, dearrow: DeArrowService) {
+    init(store: Store, service: FeedService, dearrow: DeArrowService, onContent: ((Int) -> Void)? = nil) {
         self.store = store
         self.service = service
         self.dearrow = dearrow
+        self.onContent = onContent
     }
 
-    private var loaded = false
+    private(set) var isLoaded = false
 
     /// Runs once; later calls (the tab reappearing) do nothing. The work is unstructured so that
     /// leaving the tab doesn't cancel the refresh.
     func load() async {
-        guard !loaded else { return }
-        loaded = true
+        guard !isLoaded else { return }
+        isLoaded = true
         await Task {
             await reloadCache()
             Self.log.debug("loaded \(self.rows.count) rows from cache")
@@ -82,6 +96,15 @@ final class FeedModel {
         Task { await refresh() }
     }
 
+    /// A history change only needs new progress bars, not a network refresh of every channel.
+    func reloadProgress() async {
+        guard isLoaded else { return }
+        let store = store
+        guard let latest = await Task.detached(operation: { try? store.progress() }).value else { return }
+        progress = latest
+        rebuild()
+    }
+
     private var brandingRun = 0
 
     private func applyBranding() async {
@@ -98,16 +121,8 @@ final class FeedModel {
 
     /// Recomputes rows after the DeArrow settings change.
     func rebuild() {
-        let defaults = UserDefaults.standard
-        let useTitles = defaults.object(forKey: "dearrowTitles") as? Bool ?? true
-        let useThumbnails = defaults.object(forKey: "dearrowThumbnails") as? Bool ?? true
-        rows = videos.map { v in
-            let b = branding[v.videoId]
-            return FeedRow(video: v,
-                           title: (useTitles ? b?.title : nil) ?? v.title,
-                           thumbnail: useThumbnails ? b?.thumbnailTime.flatMap { DeArrow.thumbnailURL(videoId: v.videoId, time: $0) } : nil,
-                           progress: progress[v.videoId])
-        }
+        rows = FeedRow.make(videos, branding: branding, progress: progress)
+        onContent?(rows.count)
     }
 
     private func reloadCache() async {

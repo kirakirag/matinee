@@ -21,14 +21,17 @@ public struct RelatedService: Sendable {
 
     /// Fresh from the cache, else fetched and cached. A failed fetch falls back to an expired list when there is one.
     public func related(_ videoId: String) async throws -> [ListedEntry] {
+        try Task.checkCancellation()
         let cached = try? store.related(videoId: videoId)
         let current = now()
         if let cached, current.timeIntervalSince(cached.fetchedAt) < ttl { return cached.entries }
         do {
             let entries = try await fetch(videoId)
+            try Task.checkCancellation()
             try? store.saveRelated(entries, videoId: videoId, at: current)
             return entries
         } catch {
+            try Task.checkCancellation()
             if let cached, !(error is CancellationError) { return cached.entries }
             throw error
         }

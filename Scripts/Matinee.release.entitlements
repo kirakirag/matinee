@@ -7,6 +7,10 @@
 	<true/>
 	<key>com.apple.security.network.client</key>
 	<true/>
+	<!-- Sync: paired devices connect to this Mac on the local network or Tailscale. Debug builds get this from
+	     ENABLE_INCOMING_NETWORK_CONNECTIONS. -->
+	<key>com.apple.security.network.server</key>
+	<true/>
 	<key>com.apple.security.assets.movies.read-write</key>
 	<true/>
 	<!-- The open panel, and reading the file picked in it (Settings' Takeout import). Debug builds get this from

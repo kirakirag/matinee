@@ -1,4 +1,4 @@
-From: kirakirag <50074561+kirakirag@users.noreply.github.com>
+From: Matinee contributors
 Subject: [PATCH] mac: render into a host NSView given as --wid (macvk)
 
 With --wid set to an NSView pointer, the macvk context adds its Metal-layer view as a subview of that view and

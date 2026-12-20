@@ -10,6 +10,12 @@ public struct SearchPager: Sendable {
 
     public var canLoadMore: Bool { !inFlight && !done && cursor != nil }
 
+    /// The view is leaving. Keep its loaded rows and cursor, but ignore any pending response.
+    public mutating func cancel() {
+        token += 1
+        inFlight = false
+    }
+
     /// Rows kept loaded below the last row shown: two pages, so scrolling rarely reaches the end.
     public static let prefetchRows = 40
 

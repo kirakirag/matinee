@@ -29,7 +29,29 @@ private let sample = """
 
 @Test func takeoutHistoryRejectsOtherFiles() {
     #expect(throws: TakeoutHistory.NotTakeout.self) { try TakeoutHistory.parse(Data(#"{"a":1}"#.utf8)) }
+    #expect(throws: TakeoutHistory.NotTakeout.self) { try TakeoutHistory.parse(Data(#"[{"id":123}]"#.utf8)) }
     #expect(throws: TakeoutHistory.NotTakeout.self) { try TakeoutHistory.parse(Data("<html></html>".utf8)) }
+}
+
+@Test func takeoutHistoryRecognizesOnlyYouTubeWatchLinks() throws {
+    let text = sample.replacingOccurrences(of: "www.youtube.com", with: "notyoutube.com")
+    #expect(try TakeoutHistory.parse(Data(text.utf8)).isEmpty)
+    let mobile = sample.replacingOccurrences(of: "www.youtube.com", with: "m.youtube.com")
+    #expect(try TakeoutHistory.parse(Data(mobile.utf8)).count == 2)
+    #expect(try TakeoutHistory.parse(Data("[]".utf8)).isEmpty)
+}
+
+@Test func newerImportsRefreshMetadataAndRankingEvenWhenTheNewestVideoIsUnchanged() throws {
+    let store = try Store.inMemory()
+    let previous = try TakeoutHistory.parse(Data(sample.utf8))
+    try store.saveImportedWatches(previous)
+    let before = try store.profileStamp()
+    let text = sample.replacingOccurrences(of: "No channel", with: "Edited")
+        .replacingOccurrences(of: "2026-10-18", with: "2026-10-19")
+    try store.saveImportedWatches(TakeoutHistory.parse(Data(text.utf8)))
+    #expect(try store.profileStamp() != before)
+    try store.saveImportedWatches(previous)
+    #expect(try store.importedWatches(limit: 10).last?.title == "Edited")
 }
 
 @Test func importedWatchesAreStoredApartFromHistory() throws {
@@ -63,6 +85,9 @@ private let subscriptionsCSV = "\u{FEFF}Channel Id,Channel Url,Channel Title\r\n
     #expect(throws: TakeoutSubscriptions.NotTakeout.self) { try TakeoutSubscriptions.parse(Data(sample.utf8)) }
     #expect(throws: TakeoutSubscriptions.NotTakeout.self) { try TakeoutSubscriptions.parse(Data()) }
     #expect(throws: TakeoutSubscriptions.NotTakeout.self) { try TakeoutSubscriptions.parse(Data([0xFF, 0xFE, 0x00])) }
+    #expect(throws: TakeoutSubscriptions.NotTakeout.self) { try TakeoutSubscriptions.parse(Data("A,B,C\n1,2,3".utf8)) }
+    let truncated = subscriptionsCSV + "UCabcdefghijklmnopqrstuw,url,\"truncated"
+    #expect(throws: TakeoutSubscriptions.NotTakeout.self) { try TakeoutSubscriptions.parse(Data(truncated.utf8)) }
 }
 
 @Test func importedSubscriptionsKeepExistingChannels() throws {

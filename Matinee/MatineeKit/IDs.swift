@@ -20,7 +20,7 @@ public enum ChannelID {
 
 /// A byte scan instead of a `Regex` literal: a literal is rebuilt on every call (~45 µs each, measured on Linux),
 /// and these checks run per row (DeArrow responses, thumbnail URLs, listings, the ⌘K filter's rows).
-private enum IDChars {
+enum IDChars {
     static func matches(_ s: String, prefix: String = "", length: ClosedRange<Int>, dot: Bool = false) -> Bool {
         guard s.utf8.starts(with: prefix.utf8) else { return false }
         var n = 0

@@ -49,12 +49,29 @@ public enum DownloadFiles {
 
     public static func file(videoId: String) -> URL { directory.appending(path: "\(videoId).mp4") }
 
-    /// Deletes the video's file and every partial one (`<id>.mp4.part`, `<id>.f137.mp4`, …).
+    /// The Movies folder is user-visible. Only remove regular files with a name Matinee generates.
     public static func removeAll(videoId: String, in dir: URL) throws {
         guard VideoID.isValid(videoId) else { throw WorkerError.invalidID }
-        for name in try FileManager.default.contentsOfDirectory(atPath: dir.path) where name.hasPrefix(videoId + ".") {
-            try FileManager.default.removeItem(at: dir.appending(path: name))
+        let files: [URL]
+        do {
+            files = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isRegularFileKey])
+        } catch CocoaError.fileReadNoSuchFile {
+            return  // The user removed the whole folder.
         }
+        for file in files where file.lastPathComponent.hasPrefix(videoId + ".") {
+            let suffix = file.lastPathComponent.dropFirst(videoId.count + 1)
+            guard isDownloadFile(suffix), try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { continue }
+            try FileManager.default.removeItem(at: file)
+        }
+    }
+
+    private static func isDownloadFile(_ suffix: Substring) -> Bool {
+        if ["mp4", "subtitles.json", "video.mp4", "audio.m4a"].contains(suffix) { return true }
+        if suffix.wholeMatch(of: /(?:video|audio)\.(?:part|resume)/) != nil { return true }
+        if suffix.wholeMatch(of: /[\p{L}\p{N}-]{1,35}(?:\.auto)?\.srt/) != nil { return true }
+        // Keep these media and fragment suffixes in sync with PARTIAL_RE in matinee_worker.py.
+        return suffix.wholeMatch(of: /(?:f[0-9]+(?:-[0-9]+)?\.|temp\.)(?:mp4|webm|m4a|m4v|opus|mkv)/) != nil ||
+            suffix.wholeMatch(of: /(?:f[0-9]+(?:-[0-9]+)?\.)?(?:mp4|webm|m4a|m4v|opus|mkv)\.(?:part(?:-Frag[0-9]+(?:\.part)?)?|ytdl)/) != nil
     }
 }
 
@@ -62,6 +79,13 @@ public enum DownloadFiles {
 public enum DownloadCache {
     /// The slider's stops in GB; 0 is no limit.
     public static let limits = [5, 16, 32, 0]
+
+    /// Settings uses decimal GB, the same units as the file size formatter.
+    public static func byteLimit(_ limitGB: Int) -> Int64? {
+        guard limitGB > 0 else { return nil }
+        let (bytes, overflow) = Int64(limitGB).multipliedReportingOverflow(by: 1_000_000_000)
+        return overflow ? nil : bytes
+    }
 
     /// Watched to the end: past the last 15 s (the credits), or the last tenth of a short video.
     public static func isFinished(position: Double, length: Int?) -> Bool {
@@ -84,12 +108,15 @@ public enum DownloadCache {
     /// The downloads to delete, least recently used first, until the rest fit in `limitGB` (0: none). `keep` (the one
     /// playing, the one just saved) is never deleted, even when it alone is over the limit.
     public static func evictions(_ entries: [Entry], limitGB: Int, keep: Set<String>) -> [String] {
-        guard limitGB > 0 else { return [] }
-        let limit = Int64(limitGB) * 1_000_000_000
-        var total = entries.reduce(0) { $0 + $1.bytes }
+        guard let limit = byteLimit(limitGB) else { return [] }
+        let files = entries.filter { $0.bytes > 0 }
+        var total = files.reduce(Int128(0)) { $0 + Int128($1.bytes) }
+        guard total > limit else { return [] }
         var out: [String] = []
-        for e in entries.sorted(by: { $0.lastUsed < $1.lastUsed }) where total > limit && !keep.contains(e.videoId) {
-            total -= e.bytes
+        for e in files.sorted(by: { ($0.lastUsed, $0.videoId) < ($1.lastUsed, $1.videoId) }) {
+            if total <= limit { break }
+            if keep.contains(e.videoId) { continue }
+            total -= Int128(e.bytes)
             out.append(e.videoId)
         }
         return out

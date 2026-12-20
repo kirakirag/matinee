@@ -88,12 +88,12 @@ public struct FeedService: Sendable {
             var pending = channels.makeIterator()
             var inFlight = 0
             func addNext() -> Bool {
-                guard let channel = pending.next() else { return false }
-                group.addTask { (channel.id, await refreshOne(channel.id)) }
-                return true
+                guard !Task.isCancelled, let channel = pending.next() else { return false }
+                return group.addTaskUnlessCancelled { (channel.id, await refreshOne(channel.id)) }
             }
             while inFlight < maxConcurrent, addNext() { inFlight += 1 }
             for await (id, ok) in group {
+                guard !Task.isCancelled else { break }
                 if ok { updated += 1 } else { failed.append(id) }
                 _ = addNext()
             }
@@ -102,15 +102,17 @@ public struct FeedService: Sendable {
     }
 
     private func refreshOne(_ id: String) async -> Bool {
-        guard let url = Self.feedURL(channelId: id) else { return false }
+        guard !Task.isCancelled, let url = Self.feedURL(channelId: id) else { return false }
         do {
-            switch try await fetch(url, try? store.feedValidators(channelId: id)) {
+            let previous = try store.feedValidators(channelId: id)
+            switch try await fetch(url, previous) {
             case .unchanged:
-                return true
+                return previous != nil
             case .fresh(let data, let validators):
-                let videos = try RSSParser.parse(data)
-                try store.replaceFeed(channelId: id, videos: videos, fetchedAt: now())
-                try? store.saveFeedValidators(validators, channelId: id)
+                try Task.checkCancellation()
+                let videos = try RSSParser.parse(data, expectedChannelId: id)
+                try Task.checkCancellation()
+                try store.replaceFeed(channelId: id, videos: videos, fetchedAt: now(), validators: validators)
                 return true
             }
         } catch {

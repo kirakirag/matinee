@@ -6,7 +6,8 @@ import CMpv
 enum MPVSelfTest {
     static var isRequested: Bool { UserDefaults.standard.bool(forKey: "mpvselftest") }
 
-    static func run() {
+    static func run(playerReady: Bool) {
+        guard playerReady else { return finish("MPVSELFTEST failed to start the app player") }
         guard let handle = mpv_create() else { return finish("MPVSELFTEST failed mpv_create") }
         defer { mpv_terminate_destroy(handle) }
         for (name, value) in MPVPlayer.options {
@@ -17,7 +18,8 @@ enum MPVSelfTest {
         if rc < 0 { return finish("MPVSELFTEST failed mpv_initialize rc=\(rc)") }
         guard let version = mpv_get_property_string(handle, "mpv-version") else { return finish("MPVSELFTEST failed mpv-version") }
         defer { mpv_free(version) }
-        finish("MPVSELFTEST ok version=\(String(cString: version))")
+        let renderer = MPVPlayer.usesMetal ? "Metal" : "OpenGL"
+        finish("MPVSELFTEST ok version=\(String(cString: version)) renderer=\(renderer)")
     }
 
     private static func finish(_ line: String) {

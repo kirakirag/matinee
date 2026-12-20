@@ -2,6 +2,10 @@
 
 Request:  {"rid": int, "op": "resolve", "id": str, "clients": [str] | absent, "max_height": int (144…4320) | absent}
           {"rid": int, "op": "warm"}  (runs `deno --version`; replies {"rid", "ok", "error"})
+          {"rid": int, "op": "hls", "id": str, "clients": [str] | absent}  (YouTube's HLS master playlist, for
+           AVPlayer: replies {"hls_url", "progressive_url", "expire", "qualities", "available_at", "jsc", "title",
+           "channel", "channel_id", "duration", "subtitles"}; progressive_url is the best stream with video and audio
+           in one file, null when there is none; at least one of the two is set)
           {"rid": int, "op": "list", "url": str, "n": int}  (flat listing; url must match LIST_URL_RE)
           {"rid": int, "op": "more", "cursor": int, "n": int}  (next page of a list or comments cursor)
           {"rid": int, "op": "download", "id": str, "dir": str (absolute, existing), "max_height": int (144…4320) | absent}
@@ -28,7 +32,7 @@ Response: {"rid", "ok", "error", "video_url", "audio_url", "height", "vcodec", "
            "audio_tracks": [{"lang", "name", "url", "original": bool}] (empty unless there are several languages)}
 Prints {"ready": true} once at start. Requests run concurrently (up to MAX_PARALLEL); replies come in
 completion order, matched by rid.
-Run with `python3 -I`. The Deno binary's path comes from MATINEE_DENO.
+Run with `python3 -I`. The Deno binary's path comes from MATINEE_DENO. The iOS app runs it in-process through ios_worker.py.
 """
 import collections
 import glob
@@ -141,6 +145,59 @@ def resolve(req):
         'duration': info.get('duration'),
         'subtitles': subtitles_of(info),
         'audio_tracks': audio_tracks_of(info, audio),
+    }
+
+
+HLS_EXPIRE_RE = re.compile(r'/expire/(\d+)/')
+HLS_FAST_CLIENTS = ['visionos']
+
+
+def hls_op(req):
+    vid = req.get('id')
+    clients = req.get('clients')
+    if not isinstance(vid, str) or not ID_RE.match(vid):
+        raise ValueError('invalid video id')
+    if clients is not None and not (isinstance(clients, list) and all(isinstance(c, str) for c in clients)):
+        raise ValueError('invalid clients')
+    # The visionos client alone returns the HLS master playlist with one request and no JS challenge (about 1 s
+    # against 5 s for the default clients); the default clients are the fallback when it returns none.
+    attempts = [clients] if clients is not None else [HLS_FAST_CLIENTS, None]
+    for i, attempt in enumerate(attempts):
+        log = RequestLog()
+        opts = options(log, attempt)
+        opts['format'] = 'all'   # every format, so none being "requested" can't fail the extraction
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(f'https://www.youtube.com/watch?v={vid}', download=False)
+        except yt_dlp.utils.DownloadError:
+            if i + 1 < len(attempts):
+                continue
+            raise
+        formats = info.get('formats') or []
+        hls = [f for f in formats if f.get('protocol') == 'm3u8_native'
+               and str(f.get('manifest_url', '')).startswith('https://')]
+        if hls or i + 1 == len(attempts):
+            break
+    hls_url = hls[0]['manifest_url'] if hls else None
+    muxed = [f for f in formats if f.get('protocol') == 'https' and str(f.get('url', '')).startswith('https://')
+             and f.get('vcodec') not in (None, 'none') and f.get('acodec') not in (None, 'none')]
+    progressive = max(muxed, key=lambda f: (f.get('height') or 0, f.get('tbr') or 0), default=None)
+    if not hls_url and not progressive:
+        raise ValueError('no stream AVPlayer can play')
+    expire = HLS_EXPIRE_RE.search(hls_url) if hls_url else None
+    return {
+        'hls_url': hls_url,
+        'progressive_url': progressive['url'] if progressive else None,
+        'expire': int(expire.group(1)) if expire else expire_of(progressive['url']),
+        'qualities': sorted({f['height'] for f in hls if f.get('vcodec') not in (None, 'none') and f.get('height')},
+                            reverse=True),
+        'available_at': max((f.get('available_at') or 0) for f in formats) if formats else 0,
+        'jsc': log.jsc,
+        'title': info.get('title'),
+        'channel': info.get('channel'),
+        'channel_id': info.get('channel_id'),
+        'duration': info.get('duration'),
+        'subtitles': subtitles_of(info),
     }
 
 
@@ -353,7 +410,13 @@ def drop_cursor(cursor, held):
 PROGRESS_INTERVAL = 0.5
 CANCELLED = set()   # rids of downloads asked to stop
 CANCELLED_LOCK = threading.Lock()
-PARTIAL_RE = re.compile(r'\.f\d+\.[^/]+$')
+# The user can keep other files alongside downloads in Movies/Matinee.
+# These are the same yt-dlp suffixes recognized by DownloadFiles in Swift.
+_FORMAT = r'f[0-9]+(?:-[0-9]+)?\.'
+_MEDIA = r'(?:mp4|webm|m4a|m4v|opus|mkv)'
+PARTIAL_RE = re.compile(
+    rf'(?:{_FORMAT}|temp\.){_MEDIA}|'
+    rf'(?:{_FORMAT})?{_MEDIA}\.(?:part(?:-Frag[0-9]+(?:\.part)?)?|ytdl)')
 
 
 def valid_max_height(req):
@@ -372,7 +435,7 @@ def remove_partials(directory, vid):
     """Deletes a failed download's leftovers: .part/.ytdl files and unmerged per-format files (<id>.f137.mp4)."""
     for path in glob.glob(os.path.join(glob.escape(directory), glob.escape(vid) + '.*')):
         name = os.path.basename(path)
-        if name.endswith(('.part', '.ytdl')) or PARTIAL_RE.search(name[len(vid):]):
+        if PARTIAL_RE.fullmatch(name[len(vid) + 1:]) and not os.path.islink(path):
             try:
                 os.remove(path)
             except OSError:
@@ -880,12 +943,20 @@ def playlists_op(req):
     return {'playlists': channel_playlists(data)}
 
 
-def main():
-    os.setpgrp()   # own process group, so the app can kill Deno along with us
-    print(json.dumps({'ready': True}), flush=True)
+def warm():
+    """Loads what the first request needs. The iOS app, which runs this module in-process, replaces it."""
+    subprocess.run([os.environ['MATINEE_DENO'], '--version'], capture_output=True, timeout=60, check=True)
+
+
+def main(stdin=None, stdout=None):
+    """Serves requests from stdin until it ends; the iOS app runs several of these in one process, each with its
+    own pair of streams."""
+    stdin = stdin or sys.stdin
+    stdout = stdout or sys.stdout
+    print(json.dumps({'ready': True}), file=stdout, flush=True)
     out_lock = threading.Lock()
     with ThreadPoolExecutor(MAX_PARALLEL) as pool:
-        for line in sys.stdin:
+        for line in stdin:
             if not line.strip():
                 continue
             try:
@@ -895,19 +966,21 @@ def main():
                 print('worker: ignoring malformed request', file=sys.stderr, flush=True)
                 continue
             if isinstance(req, dict) and req.get('op') == 'cancel':
-                run(req, rid, out_lock)   # at once: it must not wait behind the downloads it stops
+                run(req, rid, out_lock, stdout)   # at once: it must not wait behind the downloads it stops
             else:
-                pool.submit(run, req, rid, out_lock)
+                pool.submit(run, req, rid, out_lock, stdout)
 
 
-def run(req, rid, out_lock):
+def run(req, rid, out_lock, stdout):
     t0 = time.perf_counter()
     out = {'rid': rid, 'ok': False, 'error': None}
     try:
         if req.get('op') == 'warm':
-            subprocess.run([os.environ['MATINEE_DENO'], '--version'], capture_output=True, timeout=60, check=True)
+            warm()
         elif req.get('op') == 'resolve':
             out.update(resolve(req))
+        elif req.get('op') == 'hls':
+            out.update(hls_op(req))
         elif req.get('op') == 'list':
             out.update(list_op(req))
         elif req.get('op') == 'more':
@@ -915,7 +988,7 @@ def run(req, rid, out_lock):
         elif req.get('op') == 'download':
             def emit(event):
                 with out_lock:
-                    print(json.dumps({'rid': rid, **event}), flush=True)
+                    print(json.dumps({'rid': rid, **event}), file=stdout, flush=True)
             out.update(download_op(req, emit))
         elif req.get('op') == 'comments':
             out.update(comments_op(req))
@@ -938,8 +1011,9 @@ def run(req, rid, out_lock):
         out['error'] = str(e)[:500]
     out['ms'] = round((time.perf_counter() - t0) * 1000)
     with out_lock:
-        print(json.dumps(out), flush=True)
+        print(json.dumps(out), file=stdout, flush=True)
 
 
 if __name__ == '__main__':
+    os.setpgrp()   # own process group, so the app can kill Deno along with us
     main()

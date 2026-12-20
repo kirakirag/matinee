@@ -23,65 +23,88 @@ struct MatineeApp: App {
     @State private var downloads: DownloadManager?
     /// Owns the app's one MPVPlayer.
     @State private var player: PlaybackController?
+    @State private var playbackUnavailable = false
     /// The subscribed channels, toggled with `d` anywhere.
     @State private var subscriptions: Subscriptions?
     /// For You; its related lists are cached and shared with Up next.
     @State private var forYou: ForYouModel?
     /// "Local AI ranking"'s two models, for For You and Settings.
     @State private var localModels: LocalModels
-    /// Nil in the key bench, which touches neither the keychain nor the AirPods.
+    /// Offline diagnostics leave the keychain and AirPods alone.
     @State private var headGestures: HeadGestureService?
     /// ~/.config/matinee/settings.json, kept the same as the settings both ways.
     @State private var settingsSync: SettingsSync?
+    @State private var deviceSync: SyncController?
 
     init() {
         // Decides the renderer and sets MoltenVK's VK_DRIVER_FILES (setenv) before other threads start.
         _ = MPVPlayer.usesMetal
+        // Offline diagnostics must never open or migrate the user's library.
+        let diagnostic = KeyBench.isRequested || MPVSelfTest.isRequested
         let store = Result {
-            KeyBench.isRequested ? try KeyBench.seededStore() : try Store(path: Store.defaultURL())
+            if KeyBench.isRequested { return try KeyBench.seededStore() }
+            if diagnostic { return try Store.inMemory() }
+            return try Store(path: Store.defaultURL())
         }
         _store = State(initialValue: store)
-        // The bench must not touch the network.
-        let offline: @Sendable (URL) async throws -> Data = { _ in throw URLError(.notConnectedToInternet) }
-        let feed = try? store.get().makeFeedModel(offline: KeyBench.isRequested ? offline : nil)
-        _feed = State(initialValue: feed)
-        let historyDearrow = (try? store.get()).map {
-            KeyBench.isRequested ? DeArrowService(store: $0, fetch: offline) : DeArrowService(store: $0)
-        }
-        _historyDearrow = State(initialValue: historyDearrow)
+        let database = try? store.get()
+        let offline: DeArrowService.Fetch = { _ in throw URLError(.notConnectedToInternet) }
         // Two at once: the resolver runs at most one prefetch, so opening a video never waits behind it.
         let worker = WorkerClient.bundled(parallel: 2)
         // A prefetched video's first megabyte is fetched too, so Return starts from memory.
         let warmer = StreamWarmer()
         let listWorker = WorkerClient.bundled(parallel: 4)   // a new search never waits behind a page fetch
         _listWorker = State(initialValue: listWorker)
-        let search = try? store.get().makeSearchModel(worker: listWorker, offline: KeyBench.isRequested ? offline : nil)
+        let feed: FeedModel?
+        let search: SearchModel?
+        let forYou: ForYouModel?
+        let historyDearrow: DeArrowService?
+        let player: PlaybackController?
+        let sponsorBlock = database.map { SponsorBlockService(store: $0, fetch: diagnostic ? offline : SponsorBlockService.urlSession) }
+        if let database {
+            let dearrow = DeArrowService(store: database, fetch: diagnostic ? offline : DeArrowService.urlSession)
+            let service = diagnostic ? FeedService(store: database, fetch: offline) : FeedService(store: database)
+            let suggestions = SuggestionService(fetch: diagnostic ? offline : SuggestionService.urlSession)
+            let related = RelatedService(store: database) { id in
+                if diagnostic { throw URLError(.notConnectedToInternet) }
+                return try await listWorker.related(of: id)
+            }
+            historyDearrow = dearrow
+            feed = FeedModel(store: database, service: service, dearrow: dearrow)
+            search = SearchModel(store: database, worker: listWorker, dearrow: dearrow, suggestions: suggestions)
+            forYou = ForYouModel(store: database, related: related, dearrow: dearrow)
+
+            let resolver = PlaybackResolver(resolve: { id, clients, maxHeight in
+                if diagnostic { throw URLError(.notConnectedToInternet) }
+                return try await worker.resolve(id, clients: clients, maxHeight: maxHeight)
+            }, onPrefetched: { await warmer.warm($0) }, store: database)
+            player = MPVPlayer(streamFetch: warmer.fetch).map {
+                PlaybackController(store: database, resolver: resolver, player: $0, sponsorBlock: sponsorBlock)
+            }
+            player?.loadRelated = { try await related.related($0) }
+            _playbackUnavailable = State(initialValue: player == nil)
+        } else {
+            historyDearrow = nil
+            feed = nil
+            search = nil
+            forYou = nil
+            player = nil
+        }
+        _historyDearrow = State(initialValue: historyDearrow)
+        _feed = State(initialValue: feed)
         _search = State(initialValue: search)
-        // The bench's list moves would otherwise prefetch through the worker.
-        let resolver = KeyBench.isRequested ? PlaybackResolver { _, _, _ in throw URLError(.notConnectedToInternet) }
-                                            : PlaybackResolver(resolve: { id, clients, maxHeight in
-                                                try await worker.resolve(id, clients: clients, maxHeight: maxHeight)
-                                            }, onPrefetched: { await warmer.warm($0) }, store: try? store.get())
-        let sponsorBlock = (try? store.get()).map {
-            KeyBench.isRequested ? SponsorBlockService(store: $0, fetch: offline) : SponsorBlockService(store: $0)
-        }
-        let player = (try? store.get()).map {
-            PlaybackController(store: $0, resolver: resolver, player: MPVPlayer(streamFetch: warmer.fetch), sponsorBlock: sponsorBlock)
-        }
         // A third worker, so a download never holds up playback or listings. Progress lines restart its timeout.
-        let downloads = (try? store.get()).map {
+        let downloads = database.map {
             DownloadManager(store: $0, worker: WorkerClient.bundled(parallel: 2, timeout: .seconds(60)), sponsorBlock: sponsorBlock)
         }
         _downloads = State(initialValue: downloads)
         let nav = Navigator()
         nav.player = player
         downloads?.onNotice = { [weak nav] in nav?.show(notice: $0) }
-        if !KeyBench.isRequested {   // the bench's settings stay out of the file
+        if !diagnostic {
             let sync = SettingsSync { [weak nav] in nav?.show(notice: $0) }
             sync.start()
             _settingsSync = State(initialValue: sync)
-        }
-        if !KeyBench.isRequested {   // the bench stays offline
             player?.loadComments = { id in try await listWorker.comments(of: id, first: 20) }
             player?.loadMoreComments = { cursor in try await listWorker.moreComments(cursor: cursor, n: 20) }
             player?.loadReplies = { cursor, id in try await listWorker.replies(cursor: cursor, of: id, n: 10) }
@@ -93,7 +116,7 @@ struct MatineeApp: App {
         player?.onWatched = { [weak downloads] in downloads?.watched($0) }
         downloads?.playing = { [weak player] in player?.item?.videoId }
         player?.onOpenChannel = { [weak nav] ref, name in nav?.push(.channel(ref, name: name)) }
-        let subscriptions = (try? store.get()).map { Subscriptions(store: $0) }
+        let subscriptions = database.map { Subscriptions(store: $0, keepUnsubscribed: true) }
         subscriptions?.onChange = { [weak feed] in feed?.subscriptionsChanged() }
         subscriptions?.onNotice = { [weak nav] in nav?.show(notice: $0) }
         player?.onToggleSubscription = { [weak subscriptions] item in
@@ -101,35 +124,40 @@ struct MatineeApp: App {
         }
         _subscriptions = State(initialValue: subscriptions)
         search?.subscriptions = subscriptions
-        // The bench stays offline.
-        let bench = KeyBench.isRequested
-        let related = (try? store.get()).map { s in
-            RelatedService(store: s, fetch: { id in
-                if bench { throw URLError(.notConnectedToInternet) }
-                return try await listWorker.related(of: id)
-            })
-        }
-        let forYou = (try? store.get()).flatMap { s in related.map { ForYouModel(store: s, related: $0, dearrow: DeArrowService(store: s)) } }
         forYou?.subscriptions = subscriptions
+        forYou?.session.onError = { [weak nav] in nav?.show(notice: $0) }
+        if !diagnostic, let database {
+            let sync = SyncController(store: database) { [weak subscriptions, weak feed, weak forYou, weak nav] changes in
+                Task {
+                    if changes.channels > 0 { await subscriptions?.reload() }
+                    if changes.history > 0 { await feed?.reloadProgress() }
+                    if changes.history + changes.dismissals + changes.channels > 0 {
+                        forYou?.session.invalidate()
+                        if nav?.section == .forYou { forYou?.load() }
+                    }
+                }
+            }
+            _deviceSync = State(initialValue: sync)
+            sync.start()
+        }
         let localModels = LocalModels()
         forYou?.localModels = localModels
-        forYou?.describe = { try await listWorker.descriptions(of: $0) }
+        forYou?.rankingText.describe = { try await listWorker.descriptions(of: $0) }
         localModels.onReady = { [weak forYou] in forYou?.localModelsChanged() }
         forYou?.isPlaying = { [weak player] in
             guard let player else { return false }
             return player.phase == .resolving || player.phase == .loading || (player.phase == .playing && !player.isPaused)
         }
-        if !KeyBench.isRequested, !ModelSelfTest.isRequested { forYou?.startBackgroundRanking() }
-        if LocalModels.isEnabled, !ModelSelfTest.isRequested { localModels.download() }   // resumes an interrupted one
+        if !diagnostic, !ModelSelfTest.isRequested { forYou?.startBackgroundRanking() }
+        if !diagnostic, LocalModels.isEnabled, !ModelSelfTest.isRequested { localModels.download() }
         _localModels = State(initialValue: localModels)
-        let headGestures = KeyBench.isRequested ? nil : HeadGestureService()
+        let headGestures = diagnostic ? nil : HeadGestureService()
         player?.headGestures = headGestures
         _headGestures = State(initialValue: headGestures)
-        if let related { player?.loadRelated = { try await related.related($0) } }
         _forYou = State(initialValue: forYou)
         // A video opened alone plays its channel playlist once membership is confirmed. The bench stays offline.
-        if !KeyBench.isRequested, let s = try? store.get(), let historyDearrow {
-            let finder = ChannelPlaylistFinder(store: s, worker: listWorker, dearrow: historyDearrow)
+        if !diagnostic, let database, let historyDearrow {
+            let finder = ChannelPlaylistFinder(store: database, worker: listWorker, dearrow: historyDearrow)
             player?.onSingleOpen = { [weak player] item, token in
                 guard let player else { return }
                 finder.find(item.videoId, player: player, token: token)
@@ -154,20 +182,31 @@ struct MatineeApp: App {
                      forYou: forYou)
                 .environment(nav)
                 .environment(player)
+                .environment(deviceSync)
+                .modifier(SyncFileHandler(sync: deviceSync))
                 .environment(downloads)
                 .environment(subscriptions)
                 .environment(localModels)
                 .environment(headGestures)
                 .frame(minHeight: 500)
                 .background(WindowMinimumWidth(width: 760))
+                .alert("Playback unavailable", isPresented: $playbackUnavailable) {
+                    Button("OK") {}
+                } message: {
+                    Text("The video player could not start. You can still browse your library and change playback settings.")
+                }
                 .task {
+                    if MPVSelfTest.isRequested { MPVSelfTest.run(playerReady: player != nil); return }
                     await subscriptions?.load()
-                    if !KeyBench.isRequested { Task { await worker.warmUp() }; Task { await listWorker.warmUp() } }   // the bench stays offline
-                    if KeyBench.isRequested { await KeyBench(nav: nav).run() }
+                    if KeyBench.isRequested { await KeyBench(nav: nav).run(); return }
+                    Task { await worker.warmUp() }
+                    Task { await listWorker.warmUp() }
                     if let id = WorkerSelfTest.requestedID { await WorkerSelfTest.run(id) }
-                    if MPVSelfTest.isRequested { MPVSelfTest.run() }
                     if HeadGestureSelfTest.isRequested { HeadGestureSelfTest.run() }
                     if ModelSelfTest.isRequested { await ModelSelfTest.run(localModels) }
+                    #if DEBUG
+                    if sidebarProbeEnabled { await probeShots(nav) }
+                    #endif
                 }
         }
         .windowStyle(.hiddenTitleBar)
@@ -195,25 +234,6 @@ struct MatineeApp: App {
     }
 }
 
-private extension Store {
-    @MainActor func makeFeedModel(offline: (@Sendable (URL) async throws -> Data)?) -> FeedModel {
-        if let offline {
-            return FeedModel(store: self, service: FeedService(store: self, fetch: offline),
-                             dearrow: DeArrowService(store: self, fetch: offline))
-        }
-        return FeedModel(store: self, service: FeedService(store: self), dearrow: DeArrowService(store: self))
-    }
-
-    @MainActor func makeSearchModel(worker: WorkerClient, offline: (@Sendable (URL) async throws -> Data)?) -> SearchModel {
-        if let offline {
-            return SearchModel(store: self, worker: worker, dearrow: DeArrowService(store: self, fetch: offline),
-                               suggestions: SuggestionService(fetch: offline))
-        }
-        return SearchModel(store: self, worker: worker, dearrow: DeArrowService(store: self),
-                           suggestions: SuggestionService())
-    }
-}
-
 /// The window's minimum width, as a constraint on its content view. Not `.frame(minWidth:)`: SwiftUI hands that to the
 /// sidebar's detail column, which then can't narrow while the sidebar slides in, and the toolbar overflows (») for a
 /// moment. Not `contentMinSize` either: SwiftUI resets it.
@@ -236,3 +256,55 @@ private struct WindowMinimumWidth: NSViewRepresentable {
         }
     }
 }
+
+// The sidebar layout probe captures the contents of the window. Keep it opt-in and out of releases.
+#if DEBUG
+let sidebarProbeEnabled = ProcessInfo.processInfo.environment["PROBE"] != nil
+
+@MainActor func probeShots(_ nav: Navigator) async {
+    try? await Task.sleep(for: .seconds(3))
+    guard let w = NSApp.windows.first(where: { $0.canBecomeMain }), let frame = w.contentView?.superview else { return }
+    w.makeKeyAndOrderFront(nil); NSApp.activate()
+    func shot(_ name: String) {
+        let rep = frame.bitmapImageRepForCachingDisplay(in: frame.bounds)!
+        frame.cacheDisplay(in: frame.bounds, to: rep)
+        print("PROBEIMG \(name) \(rep.representation(using: .png, properties: [:])!.base64EncodedString())")
+    }
+    func split(_ v: NSView) -> NSSplitView? {
+        if let s = v as? NSSplitView, s.delegate is NSSplitViewController { return s }
+        for c in v.subviews { if let s = split(c) { return s } }
+        return nil
+    }
+    func rows(_ tag: String) {
+        func walk(_ v: NSView) {
+            if let t = v as? NSTableView, t.numberOfRows > 0, "\(type(of: t))".contains("Outline") {
+                let r = t.convert(t.rect(ofRow: 0), to: nil)
+                print("PROBE \(tag) sidebar row0 top", frame.bounds.height - r.maxY)
+            }
+            v.subviews.forEach(walk)
+        }
+        walk(frame)
+        print("PROBE \(tag) system toggle hidden:", w.toolbar?.items.map { "\($0.itemIdentifier.rawValue.suffix(14))=\($0.isHidden)" } ?? [])
+    }
+    let t = w.toolbar?.items.first { $0.itemIdentifier.rawValue.hasSuffix(".toggleSidebar") }
+    print("PROBE t0 hidden", t?.isHidden as Any, "view", t?.view as Any)
+    try? await Task.sleep(for: .seconds(1))
+    let t2 = w.toolbar?.items.first { $0.itemIdentifier.rawValue.hasSuffix(".toggleSidebar") }
+    print("PROBE t1 hidden", t2?.isHidden as Any, "same", t === t2)
+    func buttons(_ v: NSView) { if "\(type(of: v))".contains("Button") || v is NSButton { print("PROBE btn", type(of: v), v.convert(v.bounds, to: nil)) }; v.subviews.forEach(buttons) }
+    buttons(frame)
+    guard let item = (split(frame)?.delegate as? NSSplitViewController)?.splitViewItems.first else { print("PROBE no split"); return }
+    item.isCollapsed = false
+    try? await Task.sleep(for: .seconds(1)); shot("open"); rows("window")
+    (split(frame)?.delegate as? NSSplitViewController)?.toggleSidebar(nil)
+    try? await Task.sleep(for: .seconds(1)); print("PROBE after toggle collapsed:", item.isCollapsed); shot("collapsed")
+    item.isCollapsed = true
+    w.toggleFullScreen(nil)
+    try? await Task.sleep(for: .seconds(3)); shot("fs-collapsed")
+    item.isCollapsed = false
+    try? await Task.sleep(for: .seconds(1)); shot("fs-open"); rows("fullscreen")
+    w.toggleFullScreen(nil)
+    try? await Task.sleep(for: .seconds(3))
+    NSApp.terminate(nil)
+}
+#endif

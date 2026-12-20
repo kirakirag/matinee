@@ -2,9 +2,7 @@ import Foundation
 import Testing
 import MatineeKit
 
-private let fixture = URL(filePath: #filePath).deletingLastPathComponent().appending(path: "Fixtures").appending(path: "feed_channel.xml")
-
-private func parseFixture() throws -> [FeedVideo] { try RSSParser.parse(Data(contentsOf: fixture)) }
+private func parseFixture() throws -> [FeedVideo] { try RSSParser.parse(Data(contentsOf: testFixture("feed_channel.xml"))) }
 
 private func iso(_ s: String) -> Date? { ISO8601DateFormatter().date(from: s) }
 

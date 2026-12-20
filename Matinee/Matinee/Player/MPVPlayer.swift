@@ -84,9 +84,10 @@ final class MPVPlayer {
     private var duration: Double?
 
     /// `streamFetch` is what the ranged streams fetch with (StreamWarmer's, so prefetched first bytes are used).
-    init(streamFetch: @escaping RangedStream.Fetch = RangedStream.urlSession) {
+    init?(streamFetch: @escaping RangedStream.Fetch = RangedStream.urlSession) {
         streams = StreamRegistry(fetch: streamFetch)
-        handle = mpv_create()!
+        guard let handle = mpv_create() else { return nil }
+        self.handle = handle
         var options = Self.options
         let host = NSView(frame: .zero)
         if Self.usesMetal {
@@ -101,7 +102,23 @@ final class MPVPlayer {
             options["vo"] = "libmpv"
         }
         for (name, value) in options { Self.check(mpv_set_option_string(handle, name, value), name) }
-        Self.check(mpv_initialize(handle), "initialize")
+        let result = mpv_initialize(handle)
+        guard result >= 0 else {
+            Self.check(result, "initialize")
+            mpv_destroy(handle)
+            return nil
+        }
+        if Self.usesMetal {
+            view = host
+            glView = nil
+        } else {
+            guard let gl = MPVGLView(frame: .zero, mpv: handle) else {
+                mpv_terminate_destroy(handle)
+                return nil
+            }
+            view = gl
+            glView = gl
+        }
         mpv_request_log_messages(handle, "warn")
         let ref = Unmanaged.passRetained(streams)
         streamsRef = ref
@@ -114,15 +131,11 @@ final class MPVPlayer {
         mpv_observe_property(handle, Observed.speed.rawValue, "speed", MPV_FORMAT_DOUBLE)
         mpv_observe_property(handle, Observed.pausedForCache.rawValue, "paused-for-cache", MPV_FORMAT_FLAG)
         mpv_observe_property(handle, Observed.videoTrack.rawValue, "current-tracks/video/id", MPV_FORMAT_INT64)
-        if Self.usesMetal {
-            view = host
-            glView = nil
-        } else {
-            let gl = MPVGLView(frame: .zero, mpv: handle)
-            view = gl
-            glView = gl
-        }
         glView?.firstFrame = { [weak self] in self?.onFirstFrame?() }
+        glView?.onFailure = { [weak self] message in
+            self?.stop()
+            self?.onLoadError?(message)
+        }
         let box = Unmanaged.passRetained(WakeBox(player: self))
         wakeBox = box
         mpv_set_wakeup_callback(handle, Self.wakeup, box.toOpaque())
@@ -158,6 +171,7 @@ final class MPVPlayer {
     /// googlevideo media URLs go through the registry, which fetches them in ranged chunks with the resolved headers;
     /// anything else (HLS manifests) is opened by mpv itself with those headers.
     func load(_ r: Resolved, start: Double) {
+        if let failure = glView?.failure { onLoadError?(failure); return }
         lastLog = ""
         seeks.reset()
         forgetFile()
@@ -198,6 +212,7 @@ final class MPVPlayer {
     func play() { setProperty("pause", "no") }
     /// A saved download: a local file, so no headers and nothing for the stream registry.
     func loadFile(_ url: URL, start: Double) {
+        if let failure = glView?.failure { onLoadError?(failure); return }
         lastLog = ""
         seeks.reset()
         forgetFile()
@@ -221,6 +236,7 @@ final class MPVPlayer {
 
     private func forgetFile() {
         fileLoaded = false
+        waitingForFirstFrame = false
         fileGeneration += 1
         shownTrack = nil
         selectedTrack = nil
@@ -334,6 +350,7 @@ final class MPVPlayer {
     }
 
     private func drainEvents() {
+        guard wakeBox != nil else { return } // A wakeup queued before shutdown.
         while let event = mpv_wait_event(handle, 0), event.pointee.event_id != MPV_EVENT_NONE {
             switch event.pointee.event_id {
             case MPV_EVENT_FILE_LOADED:
@@ -359,9 +376,9 @@ final class MPVPlayer {
                 lastLog = String(cString: m.text)
                 let line = "[\(String(cString: m.prefix))] \(lastLog.trimmingCharacters(in: .whitespacesAndNewlines))"
                 if m.log_level.rawValue <= MPV_LOG_LEVEL_ERROR.rawValue {
-                    Self.log.error("\(line, privacy: .public)")
+                    Self.log.error("\(line, privacy: .private)")
                 } else {
-                    Self.log.warning("\(line, privacy: .public)")
+                    Self.log.warning("\(line, privacy: .private)")
                 }
             case MPV_EVENT_END_FILE:
                 let end = event.pointee.data.assumingMemoryBound(to: mpv_event_end_file.self).pointee

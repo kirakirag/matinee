@@ -1,10 +1,11 @@
 import Foundation
 import SQLite3
 
-public struct SQLiteError: Error, CustomStringConvertible {
+public struct SQLiteError: LocalizedError, CustomStringConvertible {
     public let code: Int32
     public let message: String
     public var description: String { "SQLite \(code): \(message)" }
+    public var errorDescription: String? { description }
 }
 
 /// A value bound to a `?` parameter. SQL is never built from strings; values always go through here.
@@ -19,9 +20,18 @@ final class SQLite {
     private let db: OpaquePointer
     private var statements: [String: OpaquePointer] = [:]
 
-    init(path: String) throws {
+    init(path: String, readOnlyCopy: Bool = false) throws {
         var handle: OpaquePointer?
-        let rc = sqlite3_open_v2(path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, nil)
+        var access = readOnlyCopy ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+        var filename = path
+        // A standalone backup can retain WAL mode without its sidecars. Mark only such copies
+        // immutable so SQLite won't try to create those files. A real WAL must still be read.
+        if readOnlyCopy, !FileManager.default.fileExists(atPath: path + "-wal"),
+           !FileManager.default.fileExists(atPath: path + "-journal") {
+            filename = URL(filePath: path).absoluteString + "?immutable=1"
+            access |= SQLITE_OPEN_URI
+        }
+        let rc = sqlite3_open_v2(filename, &handle, access | SQLITE_OPEN_NOMUTEX, nil)
         guard rc == SQLITE_OK, let handle else {
             let message = handle.map { String(cString: sqlite3_errmsg($0)) } ?? "cannot open"
             sqlite3_close_v2(handle)
@@ -44,19 +54,35 @@ final class SQLite {
     }
 
     func query<T>(_ sql: String, _ binds: [SQLValue] = [], row: (Row) throws -> T) throws -> [T] {
+        var out: [T] = []
+        try forEachRow(sql, binds) { out.append(try row($0)) }
+        return out
+    }
+
+    func forEachRow(_ sql: String, _ binds: [SQLValue] = [], _ body: (Row) throws -> Void) throws {
         let stmt = try prepare(sql, binds)
         defer { sqlite3_reset(stmt) }
-        var out: [T] = []
         while true {
             let rc = sqlite3_step(stmt)
-            if rc == SQLITE_DONE { return out }
+            if rc == SQLITE_DONE { return }
             guard rc == SQLITE_ROW else { throw error(rc) }
-            out.append(try row(Row(stmt: stmt)))
+            try body(Row(stmt: stmt))
         }
     }
 
-    func transaction<T>(_ body: () throws -> T) throws -> T {
-        try execute("BEGIN IMMEDIATE")
+    /// A consistent private copy, including changes in the write-ahead log. Used for old-schema exports.
+    func backup(to copy: SQLite) throws {
+        guard let backup = sqlite3_backup_init(copy.db, "main", db, "main") else {
+            throw copy.error(sqlite3_errcode(copy.db))
+        }
+        let step = sqlite3_backup_step(backup, -1)
+        let finish = sqlite3_backup_finish(backup)
+        guard step == SQLITE_DONE else { throw copy.error(step) }
+        guard finish == SQLITE_OK else { throw copy.error(finish) }
+    }
+
+    func transaction<T>(readOnly: Bool = false, _ body: () throws -> T) throws -> T {
+        try execute(readOnly ? "BEGIN" : "BEGIN IMMEDIATE")
         do {
             let result = try body()
             try execute("COMMIT")

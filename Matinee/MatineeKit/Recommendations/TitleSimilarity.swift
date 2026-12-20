@@ -7,8 +7,12 @@ import NaturalLanguage
 /// rest (centring, 3 best matches), and the z-score is taken across the candidates of every script together.
 /// Each script has its own model (Latin, Korean, Chinese, Japanese…), so titles are only compared within a script.
 public actor TitleSimilarity {
-    /// Whether the Latin model, which most titles use, is on this Mac.
-    public static var isAvailable: Bool { NLContextualEmbedding(script: .latin)?.hasAvailableAssets ?? false }
+    /// The simulator can report installed assets that its process cannot load.
+    public static var isAvailable: Bool {
+        guard let model = NLContextualEmbedding(script: .latin), model.hasAvailableAssets,
+              (try? model.load()) != nil else { return false }
+        return (try? model.embeddingResult(for: "Video title", language: nil)) != nil
+    }
 
     private var models: [NLScript: NLContextualEmbedding] = [:]
     private var unavailable: Set<NLScript> = []

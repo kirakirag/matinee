@@ -23,7 +23,7 @@ struct RootView: View {
             ForEach(AppSection.allCases.filter { $0 != .forYou || recommendations }, id: \.self) { s in
                 Tab(value: s) {
                     SectionStack(section: s, root: { tab(s) }, page: { destination($0, in: s) })
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .safeAreaInset(edge: .top, spacing: 0) { NowPlayingBanner() }
                         .modifier(UnderTitleBar())
                 } label: {
@@ -32,6 +32,7 @@ struct RootView: View {
             }
         }
         .tabViewStyle(.sidebarAdaptable)
+        .modifier(SidebarButton())   // under the player
         // Always in the window (PlayerView hides itself when dismissed); this body reads nothing from the player.
         .overlay { if let player { PlayerView(player: player) } }
         .overlay(alignment: .bottom) { NoticeView() }
@@ -84,47 +85,142 @@ struct RootView: View {
     }
 }
 
-/// While the player is up, hides the sidebar button over the video, and in fullscreen the whole window toolbar. A
-/// modifier, so RootView's body doesn't read the player.
+/// In fullscreen with the player up, hides the window toolbar. A modifier, so RootView's body doesn't read the player.
 private struct PlayerToolbar: ViewModifier {
     @Environment(PlaybackController.self) private var player: PlaybackController?
 
     func body(content: Content) -> some View {
-        let up = player?.isPresented == true
         content
-            .toolbarVisibility(up && player?.isFullscreen == true ? .hidden : .automatic, for: .windowToolbar)
-            .background(SidebarButtonHidden(hidden: up))
+            .toolbarVisibility(player?.isPresented == true && player?.isFullscreen == true ? .hidden : .automatic,
+                               for: .windowToolbar)
     }
 }
 
-/// `.toolbar(removing: .sidebarToggle)` leaves the sidebar TabView's button in place, so it's hidden in AppKit.
-private struct SidebarButtonHidden: NSViewRepresentable {
-    let hidden: Bool
-
-    func makeNSView(context: Context) -> Host { Host() }
-    func updateNSView(_ view: Host, context: Context) { view.hidesButton = hidden }
-
-    final class Host: NSView {
-        var hidesButton = false { didSet { apply() } }
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            DispatchQueue.main.async { self.apply() }   // SwiftUI adds the toolbar's items after the window
-        }
-        private func apply() {
-            window?.toolbar?.items.first { $0.itemIdentifier.rawValue.hasSuffix(".toggleSidebar") }?.isHidden = hidesButton
-        }
-    }
+extension EnvironmentValues {
+    /// How far the window buttons and the sidebar button reach over the content's top-left: none beside the sidebar,
+    /// their whole width with it collapsed. Whatever sits in the top-left starts after them.
+    @Entry var titleBarLeading: CGFloat = 0
+    /// The title bar row's height, for a control lined up with the window buttons.
+    @Entry var titleBarHeight: CGFloat = 0
+    /// Where the sidebar button is, from the window's top-left.
+    @Entry fileprivate var sidebarButtonFrame = CGRect.zero
 }
 
-/// Runs the content up into the hidden title bar beside the sidebar. Not with the sidebar collapsed: the window buttons
-/// and the sidebar button are then over the content's top.
-private struct UnderTitleBar: ViewModifier {
-    @State private var besideSidebar = true
+/// Matinee's own sidebar button, beside the window buttons, where the system put its own. The system's is hidden: in
+/// fullscreen it slid right whenever the window buttons appeared.
+private struct SidebarButton: ViewModifier {
+    /// Zero until the window buttons are measured.
+    @State private var frame = CGRect.zero
+    @State private var toggle: () -> Void = {}
 
     func body(content: Content) -> some View {
         content
-            .onGeometryChange(for: Bool.self) { $0.frame(in: .global).minX > 0 } action: { besideSidebar = $0 }
-            .ignoresSafeArea(.container, edges: besideSidebar ? .top : [])
+            .environment(\.sidebarButtonFrame, frame)
+            .overlay(alignment: .topLeading) {
+                if frame != .zero {
+                    Button { toggle() } label: { Image(systemName: "sidebar.left") }
+                        .buttonStyle(.glass)
+                        .buttonBorderShape(.circle)
+                        .controlSize(.large)
+                        .frame(width: frame.width, height: frame.height)
+                        .accessibilityLabel("Toggle Sidebar")
+                        .help("Hide or Show the Sidebar (B)")
+                        #if DEBUG
+                        .background { if sidebarProbeEnabled { Color.red.opacity(0.5) } }
+                        #endif
+                        .offset(x: frame.minX, y: frame.minY)
+                        .ignoresSafeArea()
+                }
+            }
+            .background(SystemSidebarButton { zoom, toggleSidebar in
+                frame = CGRect(x: zoom.maxX + 17, y: zoom.midY - 18, width: 36, height: 36)   // the system's spot
+                toggle = toggleSidebar
+            })
+    }
+}
+
+/// Hides the system sidebar button (`.toolbar(removing: .sidebarToggle)` leaves the sidebar TabView's in place).
+/// Reports the zoom button's frame from the top-left of the window holding it (in fullscreen, the toolbar's own), and
+/// a toggle that goes straight to the sidebar's split view controller.
+private struct SystemSidebarButton: NSViewRepresentable {
+    let report: (CGRect, @escaping () -> Void) -> Void
+
+    func makeNSView(context: Context) -> Host { Host(report: report) }
+    func updateNSView(_ view: Host, context: Context) { view.hideSidebarToggle() }
+
+    final class Host: NSView {
+        let report: (CGRect, @escaping () -> Void) -> Void
+        private var observer: NSObjectProtocol?
+        init(report: @escaping (CGRect, @escaping () -> Void) -> Void) { self.report = report; super.init(frame: .zero) }
+        required init?(coder: NSCoder) { fatalError() }
+
+        isolated deinit {
+            if let observer { NotificationCenter.default.removeObserver(observer) }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let observer { NotificationCenter.default.removeObserver(observer) }
+            observer = nil
+            guard window != nil else { return }
+            // SwiftUI adds the toolbar's items after the window, and again when it rebuilds the toolbar.
+            observer = NotificationCenter.default.addObserver(forName: NSToolbar.willAddItemNotification,
+                                                              object: nil, queue: .main) { [weak self] note in
+                guard let toolbar = note.object as? NSToolbar,
+                      let item = note.userInfo?["item"] as? NSToolbarItem else { return }
+                MainActor.assumeIsolated {
+                    guard toolbar === self?.window?.toolbar else { return }
+                    Self.hideIfSidebarToggle(item)
+                }
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let window else { return }
+                hideSidebarToggle()
+                guard let zoom = window.standardWindowButton(.zoomButton),
+                      let height = zoom.window?.contentView?.bounds.height else { return }
+                let r = zoom.convert(zoom.bounds, to: nil)
+                report(CGRect(x: r.minX, y: height - r.maxY, width: r.width, height: r.height)) { [weak window] in
+                    guard let content = window?.contentView else { return }
+                    (Self.splitView(in: content)?.delegate as? NSSplitViewController)?.toggleSidebar(nil)
+                }
+            }
+        }
+        override func layout() {
+            super.layout()
+            hideSidebarToggle()
+        }
+        func hideSidebarToggle() {
+            #if DEBUG
+            if sidebarProbeEnabled { print("PROBE hide", window?.toolbar?.items.map(\.itemIdentifier.rawValue) as Any) }
+            #endif
+            window?.toolbar?.items.forEach(Self.hideIfSidebarToggle)
+        }
+
+        private static func hideIfSidebarToggle(_ item: NSToolbarItem) {
+            guard !item.isHidden, item.itemIdentifier.rawValue.hasSuffix(".toggleSidebar") else { return }
+            item.isHidden = true
+            #if DEBUG
+            if sidebarProbeEnabled { print("PROBE hid", ObjectIdentifier(item)) }
+            #endif
+        }
+        private static func splitView(in view: NSView) -> NSSplitView? {
+            if let split = view as? NSSplitView, split.delegate is NSSplitViewController { return split }
+            return view.subviews.lazy.compactMap(splitView).first
+        }
+    }
+}
+
+/// Runs the content up into the hidden title bar, and tells it how far the buttons there reach over it.
+private struct UnderTitleBar: ViewModifier {
+    @Environment(\.sidebarButtonFrame) private var button
+    @State private var minX: CGFloat = 0
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.titleBarLeading, button == .zero ? 0 : max(0, button.maxX + 4 - minX))
+            .environment(\.titleBarHeight, button.midY * 2)
+            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minX } action: { minX = $0 }
+            .ignoresSafeArea(.container, edges: .top)
     }
 }
 
@@ -151,6 +247,8 @@ private struct SectionStack<Root: View, Page: View>: View {
     @ViewBuilder let root: () -> Root
     @ViewBuilder let page: (Route) -> Page
     @Environment(Navigator.self) private var nav
+    @Environment(\.titleBarLeading) private var titleBarLeading
+    @Environment(\.titleBarHeight) private var titleBarHeight
     /// The first responder before each push, given back when that page is popped (covered views don't reappear).
     @State private var responders: [WeakResponder] = []
 
@@ -163,7 +261,9 @@ private struct SectionStack<Root: View, Page: View>: View {
                     Button { nav.pop() } label: { Label("Back", systemImage: "chevron.left") }
                         .buttonStyle(.borderless)
                         .help("Back (Esc)")
-                        .padding(.horizontal, 10).padding(.top, 6)
+                        .padding(.horizontal, 10)
+                        .padding(.leading, titleBarLeading)
+                        .frame(minHeight: titleBarHeight)   // in line with the window buttons
                     page(route)
                 }
                 .background(.background), visible: i == path.count - 1)

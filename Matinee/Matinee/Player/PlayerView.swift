@@ -130,7 +130,7 @@ struct PlayerView: View {
             Text(item.displayTitle ?? (item.title.isEmpty ? "Loading…" : item.title)).font(.title3.weight(.medium)).multilineTextAlignment(.center).lineLimit(2)
             if case .failed(let f) = player.phase {
                 Text(f.message).foregroundStyle(.secondary)
-                if f == .needsAccount {
+                if f.wantsBrowser {
                     Button("Open in Brave  ↩") { player.openInBrave() }
                     if let braveError = player.braveError { Text(braveError).font(.caption).foregroundStyle(.secondary) }
                 }

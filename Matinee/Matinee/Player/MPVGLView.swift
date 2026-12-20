@@ -12,16 +12,19 @@ final class MPVGLView: NSOpenGLView {
     private var callbackBox: Unmanaged<CallbackBox>?
     /// Called on the main thread once per file, for the first draw that carries a video frame after `fileLoaded()`.
     var firstFrame: (() -> Void)?
+    var onFailure: ((String) -> Void)?
+    private(set) var failure: String?
     private var waitingForFrame = false
     private var pendingFrame = false
 
-    init(frame: NSRect, mpv: OpaquePointer) {
+    init?(frame: NSRect, mpv: OpaquePointer) {
         self.mpv = mpv
         let attributes: [NSOpenGLPixelFormatAttribute] = [
             UInt32(NSOpenGLPFADoubleBuffer), UInt32(NSOpenGLPFAAccelerated),
             UInt32(NSOpenGLPFAOpenGLProfile), UInt32(NSOpenGLProfileVersion3_2Core), 0,
         ]
-        super.init(frame: frame, pixelFormat: NSOpenGLPixelFormat(attributes: attributes))!
+        guard let format = NSOpenGLPixelFormat(attributes: attributes) else { return nil }
+        super.init(frame: frame, pixelFormat: format)
         wantsBestResolutionOpenGLSurface = true
     }
 
@@ -48,25 +51,34 @@ final class MPVGLView: NSOpenGLView {
     override func prepareOpenGL() {
         super.prepareOpenGL()
         guard renderContext == nil else { return }
-        openGLContext!.makeCurrentContext()
+        guard let context = openGLContext, let apiType = strdup(MPV_RENDER_API_TYPE_OPENGL) else {
+            return failRenderer()
+        }
+        defer { free(apiType) }
+        context.makeCurrentContext()
         var swapInterval: GLint = 1
-        openGLContext!.setValues(&swapInterval, for: .swapInterval)
+        context.setValues(&swapInterval, for: .swapInterval)
 
         var initParams = mpv_opengl_init_params(get_proc_address: Self.procAddress, get_proc_address_ctx: nil)
-        let apiType = strdup(MPV_RENDER_API_TYPE_OPENGL)!
-        defer { free(apiType) }
-        withUnsafeMutablePointer(to: &initParams) { initPtr in
+        let result = withUnsafeMutablePointer(to: &initParams) { initPtr in
             var params = [
                 mpv_render_param(type: MPV_RENDER_PARAM_API_TYPE, data: UnsafeMutableRawPointer(apiType)),
                 mpv_render_param(type: MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, data: UnsafeMutableRawPointer(initPtr)),
                 mpv_render_param(),
             ]
-            let rc = mpv_render_context_create(&renderContext, mpv, &params)
-            precondition(rc >= 0, "mpv_render_context_create failed: \(rc)")
+            return mpv_render_context_create(&renderContext, mpv, &params)
         }
+        guard result >= 0, let renderContext else { return failRenderer() }
+        failure = nil
         let box = Unmanaged.passRetained(CallbackBox(view: self))
         callbackBox = box
         mpv_render_context_set_update_callback(renderContext, Self.updateCallback, box.toOpaque())
+    }
+
+    private func failRenderer() {
+        let message = "OpenGL could not start. Try restarting Matinee or changing the renderer in Settings."
+        failure = message
+        onFailure?(message)
     }
 
     // The two C callbacks run on mpv's threads, so they are nonisolated and hop to main for anything else.
@@ -94,13 +106,13 @@ final class MPVGLView: NSOpenGLView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard let renderContext else { return }
-        openGLContext!.makeCurrentContext()
+        guard let renderContext, let context = openGLContext else { return }
+        context.makeCurrentContext()
         var fbo: GLint = 0
         glGetIntegerv(GLenum(GL_DRAW_FRAMEBUFFER_BINDING), &fbo)
         let size = convertToBacking(bounds.size)
         render(renderContext, fbo: fbo, width: Int32(size.width), height: Int32(size.height), flip: 1)
-        openGLContext!.flushBuffer()
+        context.flushBuffer()
         mpv_render_context_report_swap(renderContext)
         if pendingFrame && waitingForFrame {
             waitingForFrame = false

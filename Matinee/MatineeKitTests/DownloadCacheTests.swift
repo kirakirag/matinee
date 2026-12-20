@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-import MatineeKit
+@testable import MatineeKit
 
 private let gb: Int64 = 1_000_000_000
 private func entry(_ id: String, _ bytes: Int64, _ day: Double) -> DownloadCache.Entry {
@@ -9,6 +9,39 @@ private func entry(_ id: String, _ bytes: Int64, _ day: Double) -> DownloadCache
 
 @Test func noLimitDeletesNothing() {
     #expect(DownloadCache.evictions([entry("a", 40 * gb, 1)], limitGB: 0, keep: []).isEmpty)
+    #expect(DownloadCache.byteLimit(0) == nil)
+    #expect(DownloadCache.byteLimit(Int.max) == nil)
+    #expect(DownloadCache.byteLimit(5) == 5 * gb)
+}
+
+@Test func noSpaceIsFreedByDeletingAnEmptyFile() {
+    let files = [entry("empty", 0, 0), entry("b", 3 * gb, 1), entry("a", 3 * gb, 1)]
+    #expect(DownloadCache.evictions(files, limitGB: 5, keep: []) == ["a"])
+}
+
+@Test func measuresOnlyCompletedFilesAndUsesTheLaterOfSaveAndPlayback() async throws {
+    let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = try Store.inMemory()
+    let saved = Date(timeIntervalSince1970: 100)
+    let played = Date(timeIntervalSince1970: 300)
+    for id in ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc", "ddddddddddd"] {
+        try store.upsertDownload(Download(videoId: id, title: "", channelName: "", channelId: nil,
+                                          lengthSeconds: nil, state: id == "ccccccccccc" ? .queued : .done,
+                                          bytes: 42, addedAt: saved))
+        if id != "ddddddddddd" {
+            try Data(repeating: 1, count: 10).write(to: dir.appending(path: "\(id).mp4"))
+        }
+        try store.upsert([HistoryEntry(videoId: id, title: "", channelId: nil, channelName: "",
+                                       lengthSeconds: nil, publishedAt: nil,
+                                       watchedAt: id == "aaaaaaaaaaa" ? played : .distantPast, positionSeconds: 1)])
+    }
+    let files = try await DownloadLimit.measure(store: store, in: dir)
+    #expect(files.sorted(by: { $0.videoId < $1.videoId }) == [
+        .init(videoId: "aaaaaaaaaaa", bytes: 10, lastUsed: played),
+        .init(videoId: "bbbbbbbbbbb", bytes: 10, lastUsed: saved)
+    ])
 }
 
 @Test func underTheLimitDeletesNothing() {

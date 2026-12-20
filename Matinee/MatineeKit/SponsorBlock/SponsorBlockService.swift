@@ -28,9 +28,10 @@ public actor SponsorBlockService {
         }
     }
 
-    /// All categories (filtering happens at use). Never throws, and gives up on the network after `timeout`.
-    public func segments(for videoId: String) async -> [SponsorSegment] {
-        guard VideoID.isValid(videoId) else { return [] }
+    /// Downloads already include segments. Use them immediately, including a cached empty result.
+    public func segments(for videoId: String, preferCached: Bool = false) async -> [SponsorSegment] {
+        guard !Task.isCancelled, VideoID.isValid(videoId) else { return [] }
+        if preferCached, let saved = try? store.segments(videoId: videoId) { return saved }
         let fetch = fetch, timeout = timeout
         let url = SponsorBlock.skipSegmentsURL(prefix: DeArrow.hashPrefix(videoId))
         let request = Task { try await fetch(url) }
@@ -38,8 +39,13 @@ public actor SponsorBlockService {
             try await Task.sleep(for: timeout)
             request.cancel()
         }
-        let data = try? await request.value
+        let data = await withTaskCancellationHandler {
+            try? await request.value
+        } onCancel: {
+            request.cancel()
+        }
         timer.cancel()
+        guard !Task.isCancelled else { return [] }
         if let data, let parsed = try? SponsorBlock.parse(data, videoId: videoId) {
             try? store.saveSegments(parsed, videoId: videoId, fetchedAt: .now)
             return parsed

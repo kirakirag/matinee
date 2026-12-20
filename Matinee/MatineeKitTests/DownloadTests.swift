@@ -44,11 +44,19 @@ private func download(_ id: String, _ state: Download.State, addedAt: TimeInterv
     defer { try? FileManager.default.removeItem(at: dir) }
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     let id = "aaaaaaaaaaa"
-    for name in ["\(id).mp4", "\(id).mp4.part", "\(id).f137.mp4", "\(id).f251.webm.part", "bbbbbbbbbbb.mp4"] {
+    let keep = ["bbbbbbbbbbb.mp4", "\(id).notes", "\(id).mp4.backup", "\(id).f137.txt", "\(id).film.part"]
+    let remove = ["\(id).mp4", "\(id).mp4.part", "\(id).f137.mp4", "\(id).f251.webm.part",
+                  "\(id).mp4.ytdl", "\(id).f140.m4a.part-Frag18", "\(id).temp.mp4",
+                  "\(id).video.part", "\(id).audio.resume", "\(id).video.mp4", "\(id).audio.m4a",
+                  "\(id).subtitles.json", "\(id).en.auto.srt"]
+    for name in keep + remove {
         FileManager.default.createFile(atPath: dir.appending(path: name).path, contents: Data("x".utf8))
     }
+    let folder = "\(id).f248.webm"
+    try FileManager.default.createDirectory(at: dir.appending(path: folder), withIntermediateDirectories: false)
+    try Data("notes".utf8).write(to: dir.appending(path: folder + "/important.txt"))
     try DownloadFiles.removeAll(videoId: id, in: dir)
-    #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path) == ["bbbbbbbbbbb.mp4"])
+    #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted() == (keep + [folder]).sorted())
     try DownloadFiles.removeAll(videoId: id, in: dir)   // nothing left: no error
     #expect(throws: (any Error).self) { try DownloadFiles.removeAll(videoId: "../../etc/x", in: dir) }
 }
@@ -67,7 +75,8 @@ private func download(_ id: String, _ state: Download.State, addedAt: TimeInterv
     try old.saveSegments([SponsorSegment(category: "sponsor", start: 1, end: 2, uuid: "u")], videoId: "aaaaaaaaaaa", fetchedAt: .now)
     var h: OpaquePointer?
     #expect(sqlite3_open(url.path, &h) == SQLITE_OK)
-    #expect(sqlite3_exec(h, "DROP TABLE download; PRAGMA user_version = 4;", nil, nil, nil) == SQLITE_OK)
+    #expect(sqlite3_exec(h, "DROP TABLE download; ALTER TABLE history DROP COLUMN restored_at; PRAGMA user_version = 4;",
+                         nil, nil, nil) == SQLITE_OK)
     sqlite3_close(h)
     let s = try Store(path: url)
     #expect(try s.segments(videoId: "aaaaaaaaaaa")?.count == 1)
@@ -80,12 +89,15 @@ private func download(_ id: String, _ state: Download.State, addedAt: TimeInterv
     defer { try? FileManager.default.removeItem(at: dir) }
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     let file = dir.appending(path: "aaaaaaaaaaa.mp4")
-    let exists = { (url: URL) in FileManager.default.fileExists(atPath: url.path) }
     let done = download("aaaaaaaaaaa", .done)
-    #expect(LocalCopy.file(for: done, in: dir, exists: exists) == nil)   // removed in Finder
+    #expect(LocalCopy.file(for: done, in: dir) == nil)
+    try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+    #expect(LocalCopy.file(for: done, in: dir) == nil)
+    try FileManager.default.removeItem(at: file)
+    try Data().write(to: file)
+    #expect(LocalCopy.file(for: done, in: dir) == nil)
     FileManager.default.createFile(atPath: file.path, contents: Data("x".utf8))
-    #expect(LocalCopy.file(for: done, in: dir, exists: exists) == file)
-    #expect(LocalCopy.file(for: download("aaaaaaaaaaa", .downloading), in: dir, exists: exists) == nil)
-    #expect(LocalCopy.file(for: nil, in: dir, exists: exists) == nil)
-    #expect(LocalCopy.file(for: done, exists: { _ in true }) == DownloadFiles.file(videoId: "aaaaaaaaaaa"))
+    #expect(LocalCopy.file(for: done, in: dir) == file)
+    #expect(LocalCopy.file(for: download("aaaaaaaaaaa", .downloading), in: dir) == nil)
+    #expect(LocalCopy.file(for: nil, in: dir) == nil)
 }

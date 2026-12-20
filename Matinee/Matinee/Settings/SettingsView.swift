@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct SettingsView: View {
     let store: Store?
     @Environment(Subscriptions.self) private var subscriptions: Subscriptions?
+    @Environment(SyncController.self) private var sync: SyncController?
     @Environment(Navigator.self) private var nav
     /// Which Takeout file the open picker is for.
     @State private var importing: TakeoutFile?
@@ -159,6 +160,7 @@ struct SettingsView: View {
                 Text("When downloads take more than this, the ones unused longest are deleted. A video watched to the end is deleted from Downloads.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            if let sync { SyncSettingsSection(sync: sync) }
             Section("Open in Brave") {
                 TextField("Brave profile", text: $braveProfile, prompt: Text("Default"))
                     .focused($editingBrave)

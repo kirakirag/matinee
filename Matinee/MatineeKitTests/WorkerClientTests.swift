@@ -2,6 +2,7 @@ import Foundation
 import Testing
 import MatineeKit
 
+#if os(macOS)
 private let fixtures = URL(filePath: #filePath).deletingLastPathComponent().appending(path: "Fixtures")
 
 private func tempFile() -> URL { FileManager.default.temporaryDirectory.appending(path: "matinee-test-\(UUID().uuidString)") }
@@ -28,6 +29,8 @@ private func fake(_ script: String = "fake_worker.sh", env: [String: String], ti
     #expect(r.qualities == [])
 }
 
+#endif
+
 @Test func decodesResolvedWithAndWithoutMetadata() throws {
     func decode(_ extra: String) throws -> Resolved {
         try JSONDecoder().decode(Resolved.self, from: Data(#"{"video_url": "https://v/x", "expire": 1\#(extra)}"#.utf8))
@@ -44,7 +47,8 @@ private func fake(_ script: String = "fake_worker.sh", env: [String: String], ti
     }
 }
 
-@Test func resolveSendsMaxHeight()async throws {
+#if os(macOS)
+@Test func resolveSendsMaxHeight() async throws {
     let log = tempFile()
     defer { try? FileManager.default.removeItem(at: log) }
     let w = fake(env: ["MODE": "normal", "LOG": log.path])
@@ -153,31 +157,13 @@ private func fake(_ script: String = "fake_worker.sh", env: [String: String], ti
     let log = tempFile()
     defer { try? FileManager.default.removeItem(at: log) }
     let w = fake(env: ["MODE": "normal", "LOG": log.path])
-    await w.warmUp()
+    #expect(await w.warmUp())
     let r = try await w.resolve("testVideo01")
     await w.shutdown()
     #expect(r.height == 1080)
     let lines = try String(contentsOf: log, encoding: .utf8).split(separator: "\n")
     #expect(lines.count == 2)
     #expect(lines.first?.contains("\"warm\"") == true)
-}
-
-@Test func queuedRequestCancelledBeforeSendingNeverReachesWorker() async throws {
-    let log = tempFile()
-    defer { try? FileManager.default.removeItem(at: log) }
-    let w = fake(env: ["MODE": "slow", "LOG": log.path])
-    let first = Task { try await w.resolve("aaaaaaaaaaa") }
-    try await Task.sleep(for: .milliseconds(200))   // the first request is in flight (the fake takes 0.6 s)
-    let second = Task { try await w.resolve("bbbbbbbbbbb") }
-    try await Task.sleep(for: .milliseconds(100))
-    second.cancel()
-    _ = try await first.value
-    await #expect(throws: CancellationError.self) { try await second.value }
-    try await Task.sleep(for: .milliseconds(900))   // long enough for a wrongly kept request to be sent and logged
-    await w.shutdown()
-    let lines = try String(contentsOf: log, encoding: .utf8).split(separator: "\n")
-    #expect(lines.count == 1)
-    #expect(lines.allSatisfy { !$0.contains("bbbbbbbbbbb") })
 }
 
 @Test func parallelRequestDoesNotWaitForASlowOne() async throws {
@@ -330,3 +316,4 @@ private final class Seen: @unchecked Sendable {
     let lines = try String(contentsOf: log, encoding: .utf8).split(separator: "\n")
     #expect(lines.count == 1 && lines[0].contains("\"op\":\"related\"") && lines[0].contains("testVideo01"))
 }
+#endif

@@ -1,6 +1,20 @@
 import Foundation
 import Synchronization
 
+enum DatabaseError: LocalizedError {
+    case newerSchema(Int)
+    case invalidSource
+    case conflictingDestination
+
+    var errorDescription: String? {
+        switch self {
+        case .newerSchema(let version): "Database version \(version) requires a newer release of Matinee."
+        case .invalidSource: "Choose an existing copy of a Matinee database."
+        case .conflictingDestination: "Choose a separate .matinee file for the export."
+        }
+    }
+}
+
 /// The app's database: subscriptions and watch history. One connection, serialised by a mutex.
 public final class Store: Sendable {
     private let db: Mutex<SQLite>
@@ -25,13 +39,16 @@ public final class Store: Sendable {
         URL.applicationSupportDirectory.appending(path: "Matinee/matinee.sqlite")
     }
 
-    private static func migrate(_ db: SQLite) throws {
+    static let schemaVersion = 15
+
+    static func migrate(_ db: SQLite) throws {
+        let version = try db.query("PRAGMA user_version") { $0.int(0) ?? 0 }.first ?? 0
+        guard version <= schemaVersion else { throw DatabaseError.newerSchema(version) }
         try db.execute("PRAGMA journal_mode = WAL")
         // With WAL this can't corrupt the file; a power loss may only drop the last commits (a history position, a
         // cache row). FULL syncs on every commit: once per channel on a feed refresh, per DeArrow prefix, and on the
         // main thread for each history save during playback.
         try db.execute("PRAGMA synchronous = NORMAL")
-        let version = try db.query("PRAGMA user_version") { $0.int(0) ?? 0 }.first ?? 0
         if version < 1 {
             try db.transaction {
                 try db.execute("""
@@ -158,6 +175,47 @@ public final class Store: Sendable {
                 try db.execute("PRAGMA user_version = 13")
             }
         }
+        if version < 14 {
+            try db.transaction {
+                try db.execute("""
+                    CREATE TABLE IF NOT EXISTS sync_tombstone(kind TEXT NOT NULL, item_id TEXT NOT NULL,
+                                                              deleted_at REAL NOT NULL, PRIMARY KEY(kind, item_id))
+                    """)
+                try db.execute("PRAGMA user_version = 14")
+            }
+        }
+        if version < 15 {
+            try db.transaction {
+                try db.execute("ALTER TABLE history ADD COLUMN restored_at REAL")
+                try db.execute("CREATE INDEX IF NOT EXISTS imported_watched ON imported_watch(watched_at DESC, video_id)")
+                // In v14 Undo put back the row but left its deletion in place. Preserve those visible entries.
+                try db.execute("""
+                    UPDATE history SET restored_at = t.deleted_at + 0.001
+                    FROM sync_tombstone AS t
+                    WHERE t.kind = 'history' AND t.item_id = history.video_id AND t.deleted_at >= history.watched_at
+                    """)
+                try db.execute("""
+                    DELETE FROM sync_tombstone WHERE kind = 'history' AND item_id IN (SELECT video_id FROM history)
+                    """)
+                try db.execute("""
+                    UPDATE channel SET subscribed_at = t.deleted_at + 0.001
+                    FROM sync_tombstone AS t
+                    WHERE t.kind = 'channel' AND t.item_id = channel.id AND t.deleted_at >= channel.subscribed_at
+                    """)
+                try db.execute("""
+                    DELETE FROM sync_tombstone WHERE kind = 'channel' AND item_id IN (SELECT id FROM channel)
+                    """)
+                try db.execute("""
+                    UPDATE dismissal SET at = t.deleted_at + 0.001
+                    FROM sync_tombstone AS t
+                    WHERE t.kind = 'dismissal' AND t.item_id = dismissal.video_id AND t.deleted_at >= dismissal.at
+                    """)
+                try db.execute("""
+                    DELETE FROM sync_tombstone WHERE kind = 'dismissal' AND item_id IN (SELECT video_id FROM dismissal)
+                    """)
+                try db.execute("PRAGMA user_version = 15")
+            }
+        }
     }
 
     // MARK: Subscriptions
@@ -173,79 +231,91 @@ public final class Store: Sendable {
 
     public func upsert(_ channels: [Channel]) throws {
         try db.withLock { db in
-            try db.transaction {
-                for c in channels {
-                    try db.execute("""
-                        INSERT INTO channel(id, name, thumbnail, subscribed_at) VALUES (?, ?, ?, ?)
-                        ON CONFLICT(id) DO UPDATE SET name = excluded.name, thumbnail = excluded.thumbnail,
-                            subscribed_at = excluded.subscribed_at
-                        """, [.text(c.id), .text(c.name), c.thumbnailURL.map { .text($0.absoluteString) } ?? .null,
-                              .real(c.subscribedAt.timeIntervalSince1970)])
-                }
-            }
+            try db.transaction { _ = try db.saveChannels(channels, replacingExisting: true) }
         }
     }
 
-    /// Subscribes to the channels not already subscribed, leaving existing ones as they are; returns how many were new.
+    /// Imports add missing subscriptions, keeping existing names, avatars and dates.
     public func addSubscriptions(_ channels: [Channel]) throws -> Int {
         try db.withLock { db in
-            let sql = "SELECT COUNT(*) FROM channel"
-            let before = try db.query(sql) { $0.int(0) ?? 0 }.first ?? 0
-            try db.transaction {
-                for c in channels {
-                    try db.execute("""
-                        INSERT INTO channel(id, name, thumbnail, subscribed_at) VALUES (?, ?, ?, ?)
-                        ON CONFLICT(id) DO NOTHING
-                        """, [.text(c.id), .text(c.name), c.thumbnailURL.map { .text($0.absoluteString) } ?? .null,
-                              .real(c.subscribedAt.timeIntervalSince1970)])
-                }
-            }
-            return (try db.query(sql) { $0.int(0) ?? 0 }.first ?? 0) - before
+            try db.transaction { try db.saveChannels(channels, replacingExisting: false) }
         }
     }
 
-    public func unsubscribe(channelId: String) throws {
-        try db.withLock { db in try db.execute("DELETE FROM channel WHERE id = ?", [.text(channelId)]) }
+    /// A FreeTube copy is a single import. Don't leave half of it applied if any database write fails.
+    func importFreeTube(channels: [Channel], history: [HistoryEntry], undated: Set<String>) throws -> (channels: Int, history: Int) {
+        try db.withLock { db in
+            try db.transaction {
+                let added = try db.saveChannels(channels, replacingExisting: false)
+                var saved = 0
+                for entry in history {
+                    let existing = try db.query("""
+                        SELECT COALESCE(restored_at, watched_at) FROM history WHERE video_id = ?
+                        UNION ALL SELECT deleted_at FROM sync_tombstone WHERE kind = 'history' AND item_id = ?
+                        """, [.text(entry.id), .text(entry.id)]) { $0.real(0)! }.max()
+                    if let existing, undated.contains(entry.id) || existing >= entry.watchedAt.timeIntervalSince1970 {
+                        continue
+                    }
+                    try db.saveHistory(entry, restoring: false)
+                    saved += 1
+                }
+                return (added, saved)
+            }
+        }
+    }
+
+    public func unsubscribe(channelId: String, at now: Date = .now) throws {
+        try db.withLock { db in
+            try db.transaction {
+                let existing = try db.query("SELECT subscribed_at FROM channel WHERE id = ?", [.text(channelId)]) { $0.real(0) }.first ?? nil
+                try db.execute("DELETE FROM channel WHERE id = ?", [.text(channelId)])
+                try Self.writeTombstone(db, kind: .channel, itemId: channelId, existingTimestamp: existing, at: now)
+            }
+        }
     }
 
     // MARK: History
+
+    private static func historyRow(_ r: SQLite.Row) -> HistoryEntry {
+        HistoryEntry(videoId: r.text(0)!, title: r.text(1)!, channelId: r.text(2), channelName: r.text(3)!,
+                     lengthSeconds: r.int(4), publishedAt: r.real(5).map(Date.init(timeIntervalSince1970:)),
+                     watchedAt: Date(timeIntervalSince1970: r.real(6)!), positionSeconds: r.real(7)!)
+    }
 
     public func history() throws -> [HistoryEntry] {
         try db.withLock { db in
             try db.query("""
                 SELECT video_id, title, channel_id, channel_name, length_seconds, published_at, watched_at, position
-                FROM history ORDER BY watched_at DESC
-                """) { r in
-                HistoryEntry(videoId: r.text(0)!, title: r.text(1)!, channelId: r.text(2), channelName: r.text(3)!,
-                             lengthSeconds: r.int(4), publishedAt: r.real(5).map(Date.init(timeIntervalSince1970:)),
-                             watchedAt: Date(timeIntervalSince1970: r.real(6)!), positionSeconds: r.real(7)!)
-            }
+                FROM history ORDER BY watched_at DESC, video_id
+                """, row: Self.historyRow)
         }
     }
 
     public func upsert(_ history: [HistoryEntry]) throws {
         try db.withLock { db in
             try db.transaction {
-                for h in history {
-                    try db.execute("""
-                        INSERT INTO history(video_id, title, channel_id, channel_name, length_seconds, published_at,
-                            watched_at, position) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(video_id) DO UPDATE SET title = excluded.title, channel_id = excluded.channel_id,
-                            channel_name = excluded.channel_name, length_seconds = COALESCE(excluded.length_seconds, length_seconds),
-                            published_at = excluded.published_at, watched_at = excluded.watched_at,
-                            position = excluded.position
-                        """, [.text(h.videoId), .text(h.title), h.channelId.map { .text($0) } ?? .null, .text(h.channelName),
-                              h.lengthSeconds.map { .int($0) } ?? .null,
-                              h.publishedAt.map { .real($0.timeIntervalSince1970) } ?? .null,
-                              .real(h.watchedAt.timeIntervalSince1970), .real(h.positionSeconds)])
-                }
+                for entry in history { try db.saveHistory(entry, restoring: true) }
             }
         }
     }
 
+    /// An older playback callback should never undo a deletion or rewind a newer session.
+    public func recordPlayback(_ entry: HistoryEntry) throws {
+        try db.withLock { db in
+            try db.transaction { try db.saveHistory(entry, restoring: false) }
+        }
+    }
+
     /// Upserting the entry again undoes it.
-    public func deleteHistory(videoId: String) throws {
-        try db.withLock { db in try db.execute("DELETE FROM history WHERE video_id = ?", [.text(videoId)]) }
+    public func deleteHistory(videoId: String, at now: Date = .now) throws {
+        try db.withLock { db in
+            try db.transaction {
+                let existing = try db.query("SELECT COALESCE(restored_at, watched_at) FROM history WHERE video_id = ?",
+                                            [.text(videoId)]) { $0.real(0)! }.first
+                try db.execute("DELETE FROM history WHERE video_id = ?", [.text(videoId)])
+                try Self.writeTombstone(db, kind: .history, itemId: videoId, existingTimestamp: existing, at: now)
+            }
+        }
     }
 
     public func historyEntry(videoId: String) throws -> HistoryEntry? {
@@ -253,11 +323,7 @@ public final class Store: Sendable {
             try db.query("""
                 SELECT video_id, title, channel_id, channel_name, length_seconds, published_at, watched_at, position
                 FROM history WHERE video_id = ?
-                """, [.text(videoId)]) { r in
-                HistoryEntry(videoId: r.text(0)!, title: r.text(1)!, channelId: r.text(2), channelName: r.text(3)!,
-                             lengthSeconds: r.int(4), publishedAt: r.real(5).map(Date.init(timeIntervalSince1970:)),
-                             watchedAt: Date(timeIntervalSince1970: r.real(6)!), positionSeconds: r.real(7)!)
-            }.first
+                """, [.text(videoId)], row: Self.historyRow).first
         }
     }
 
@@ -287,23 +353,42 @@ public final class Store: Sendable {
 
     public func touchPlaylist(_ p: RecentPlaylist) throws {
         try db.withLock { db in
-            try db.execute("""
-                INSERT INTO recent_playlist(id, title, channel_name, video_count, opened_at) VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET title = excluded.title, channel_name = excluded.channel_name,
-                    video_count = excluded.video_count, opened_at = excluded.opened_at
-                """, [.text(p.id), .text(p.title), p.channelName.map { .text($0) } ?? .null,
-                      p.videoCount.map { .int($0) } ?? .null, .real(p.openedAt.timeIntervalSince1970)])
+            try db.transaction {
+                let ts = p.openedAt.timeIntervalSince1970
+                // Later pages fill in the count using the original open date. The user may already
+                // have removed this playlist or opened it again on a different device.
+                try db.execute("""
+                    INSERT INTO recent_playlist(id, title, channel_name, video_count, opened_at)
+                    SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS (
+                        SELECT 1 FROM sync_tombstone WHERE kind = 'playlist' AND item_id = ?1 AND deleted_at >= ?5
+                    )
+                    ON CONFLICT(id) DO UPDATE SET title = excluded.title, channel_name = excluded.channel_name,
+                        video_count = excluded.video_count, opened_at = excluded.opened_at
+                    WHERE excluded.opened_at >= recent_playlist.opened_at
+                    """, [.text(p.id), .text(p.title), p.channelName.map { .text($0) } ?? .null,
+                          p.videoCount.map { .int($0) } ?? .null, .real(ts)])
+                try db.execute("DELETE FROM sync_tombstone WHERE kind = 'playlist' AND item_id = ? AND deleted_at < ?",
+                               [.text(p.id), .real(ts)])
+            }
         }
     }
 
-    public func removePlaylist(id: String) throws {
-        try db.withLock { db in try db.execute("DELETE FROM recent_playlist WHERE id = ?", [.text(id)]) }
+    public func removePlaylist(id: String, at now: Date = .now) throws {
+        try db.withLock { db in
+            try db.transaction {
+                let existing = try db.query("SELECT opened_at FROM recent_playlist WHERE id = ?", [.text(id)]) { $0.real(0) }.first ?? nil
+                try db.execute("DELETE FROM recent_playlist WHERE id = ?", [.text(id)])
+                try Self.writeTombstone(db, kind: .playlist, itemId: id, existingTimestamp: existing, at: now)
+            }
+        }
     }
 
     // MARK: Feed cache
 
-    /// Replaces one channel's cached videos in a single transaction.
-    public func replaceFeed(channelId: String, videos: [FeedVideo], fetchedAt: Date) throws {
+    /// Commit the videos and their HTTP validators together. A future 304 must refer to these exact rows.
+    public func replaceFeed(channelId: String, videos: [FeedVideo], fetchedAt: Date,
+                            validators: FeedService.Validators? = nil) throws {
+        guard videos.allSatisfy({ $0.channelId == channelId }) else { throw RSSParser.Error.malformed }
         try db.withLock { db in
             try db.transaction {
                 try db.execute("DELETE FROM feed_video WHERE channel_id = ?", [.text(channelId)])
@@ -314,6 +399,13 @@ public final class Store: Sendable {
                         """, [.text(v.videoId), .text(v.channelId), .text(v.channelName), .text(v.title),
                               .real(v.publishedAt.timeIntervalSince1970), v.views.map { .int($0) } ?? .null,
                               .real(fetchedAt.timeIntervalSince1970)])
+                }
+                if let validators {
+                    try db.execute("INSERT OR REPLACE INTO feed_validator(channel_id, etag, last_modified) VALUES (?, ?, ?)",
+                                   [.text(channelId), validators.etag.map(SQLValue.text) ?? .null,
+                                    validators.lastModified.map(SQLValue.text) ?? .null])
+                } else {
+                    try db.execute("DELETE FROM feed_validator WHERE channel_id = ?", [.text(channelId)])
                 }
             }
         }
@@ -430,6 +522,17 @@ public final class Store: Sendable {
         try db.withLock { db in try db.execute("DELETE FROM download WHERE video_id = ?", [.text(videoId)]) }
     }
 
+    /// Fetch all last-use dates in one query. A video played before it was saved counts from its save date.
+    func downloadLastUses() throws -> [(id: String, date: Date)] {
+        try db.withLock { db in
+            try db.query("""
+                SELECT d.video_id, MAX(d.added_at, COALESCE(h.watched_at, d.added_at))
+                FROM download AS d LEFT JOIN history AS h USING(video_id)
+                WHERE d.state = 'done'
+                """) { ($0.text(0)!, Date(timeIntervalSince1970: $0.real(1)!)) }
+        }
+    }
+
     // MARK: Resolved streams (kept across launches until they expire)
 
     public func resolved(videoId: String, maxHeight: Int?) throws -> Resolved? {
@@ -463,18 +566,6 @@ public final class Store: Sendable {
             try db.query("SELECT etag, last_modified FROM feed_validator WHERE channel_id = ?", [.text(channelId)]) {
                 FeedService.Validators(etag: $0.text(0), lastModified: $0.text(1))
             }.first
-        }
-    }
-
-    /// nil forgets them (the server sent none), so a stale validator is never sent.
-    public func saveFeedValidators(_ v: FeedService.Validators?, channelId: String) throws {
-        try db.withLock { db in
-            if let v {
-                try db.execute("INSERT OR REPLACE INTO feed_validator(channel_id, etag, last_modified) VALUES (?, ?, ?)",
-                               [.text(channelId), v.etag.map { .text($0) } ?? .null, v.lastModified.map { .text($0) } ?? .null])
-            } else {
-                try db.execute("DELETE FROM feed_validator WHERE channel_id = ?", [.text(channelId)])
-            }
         }
     }
 
@@ -593,15 +684,45 @@ public final class Store: Sendable {
         }
     }
 
-    /// Changes whenever For You's inputs do: a watch (new or again), an import, a dismissal or its undo. Equal stamps
-    /// mean For You's ranking would come out the same, so it needn't run again.
+    /// Cheap change check when reopening For You. Include the dates of the whole recent window
+    /// because a second Takeout import or sync can update a watch behind the newest one.
     public func profileStamp() throws -> [Double] {
         try db.withLock { db in
             try db.query("""
-                SELECT (SELECT COUNT(*) FROM history), (SELECT COALESCE(MAX(watched_at), 0) FROM history),
-                       (SELECT COUNT(*) FROM imported_watch), (SELECT COALESCE(MAX(watched_at), 0) FROM imported_watch),
-                       (SELECT COUNT(*) FROM dismissal), (SELECT COALESCE(MAX(at), 0) FROM dismissal)
-                """) { r in (0..<6).map { r.real($0) ?? Double(r.int($0) ?? 0) } }.first ?? []
+                SELECT (SELECT COUNT(*) FROM history),
+                       (SELECT TOTAL(watched_at) FROM (SELECT watched_at FROM history ORDER BY watched_at DESC LIMIT ?)),
+                       (SELECT COUNT(*) FROM imported_watch),
+                       (SELECT TOTAL(watched_at) FROM (SELECT watched_at FROM imported_watch ORDER BY watched_at DESC LIMIT ?)),
+                       (SELECT COUNT(*) FROM dismissal), (SELECT MAX(at) FROM dismissal),
+                       (SELECT COUNT(*) FROM channel), (SELECT MAX(subscribed_at) FROM channel)
+                """, [.int(RecommendationProfile.window), .int(RecommendationProfile.window)]) { r in
+                (0..<8).map { r.real($0) ?? 0 }
+            }.first ?? []
+        }
+    }
+
+    /// All watched IDs exclude repeats. Only the newest 100 distinct videos need metadata.
+    /// Each table has one row per video, so its first 100 always cover its share of the result.
+    public func recommendationProfile() throws -> RecommendationProfile {
+        try db.withLock { db in
+            try db.transaction(readOnly: true) {
+                var watched = Set<String>()
+                try db.forEachRow("SELECT video_id FROM history UNION ALL SELECT video_id FROM imported_watch") {
+                    watched.insert($0.text(0)!)
+                }
+                let recent = try db.query("""
+                    WITH local AS (
+                        SELECT video_id, title, channel_id, channel_name, length_seconds, published_at, watched_at, position, 0 AS source
+                        FROM history ORDER BY watched_at DESC, video_id LIMIT ?
+                    ), imported AS (
+                        SELECT video_id, title, channel_id, channel_name, NULL, NULL, watched_at, 0, 1
+                        FROM imported_watch ORDER BY watched_at DESC, video_id LIMIT ?
+                    )
+                    SELECT * FROM local UNION ALL SELECT * FROM imported
+                    ORDER BY watched_at DESC, video_id, source
+                    """, [.int(RecommendationProfile.window), .int(RecommendationProfile.window)], row: Self.historyRow)
+                return RecommendationProfile(watched: watched, recent: recent)
+            }
         }
     }
 
@@ -617,7 +738,10 @@ public final class Store: Sendable {
                 for w in watches {
                     try db.execute("""
                         INSERT INTO imported_watch(video_id, title, channel_id, channel_name, watched_at) VALUES (?, ?, ?, ?, ?)
-                        ON CONFLICT(video_id) DO UPDATE SET watched_at = max(watched_at, excluded.watched_at)
+                        ON CONFLICT(video_id) DO UPDATE SET watched_at = excluded.watched_at, title = excluded.title,
+                            channel_id = COALESCE(excluded.channel_id, channel_id),
+                            channel_name = COALESCE(NULLIF(excluded.channel_name, ''), channel_name)
+                        WHERE excluded.watched_at > watched_at
                         """, [.text(w.videoId), .text(w.title), w.channelId.map(SQLValue.text) ?? .null,
                               .text(w.channelName), .real(w.watchedAt.timeIntervalSince1970)])
                 }
@@ -630,13 +754,9 @@ public final class Store: Sendable {
     public func importedWatches(limit: Int) throws -> [HistoryEntry] {
         try db.withLock { db in
             try db.query("""
-                SELECT video_id, title, channel_id, channel_name, watched_at FROM imported_watch
-                ORDER BY watched_at DESC LIMIT ?
-                """, [.int(limit)]) { r in
-                HistoryEntry(videoId: r.text(0)!, title: r.text(1)!, channelId: r.text(2), channelName: r.text(3)!,
-                             lengthSeconds: nil, publishedAt: nil, watchedAt: Date(timeIntervalSince1970: r.real(4)!),
-                             positionSeconds: 0)
-            }
+                SELECT video_id, title, channel_id, channel_name, NULL, NULL, watched_at, 0 FROM imported_watch
+                ORDER BY watched_at DESC, video_id LIMIT ?
+                """, [.int(limit)], row: Self.historyRow)
         }
     }
 
@@ -644,9 +764,12 @@ public final class Store: Sendable {
 
     public func dismiss(_ d: Dismissal) throws {
         try db.withLock { db in
-            try db.execute("INSERT OR REPLACE INTO dismissal(video_id, title, channel_id, hides_channel, at) VALUES (?, ?, ?, ?, ?)",
-                           [.text(d.videoId), .text(d.title), d.channelId.map { .text($0) } ?? .null,
-                            .int(d.hidesChannel ? 1 : 0), .real(d.at.timeIntervalSince1970)])
+            try db.transaction {
+                let ts = try db.editTimestamp(kind: .dismissal, id: d.videoId, at: d.at)
+                try db.execute("INSERT OR REPLACE INTO dismissal(video_id, title, channel_id, hides_channel, at) VALUES (?, ?, ?, ?, ?)",
+                               [.text(d.videoId), .text(d.title), d.channelId.map { .text($0) } ?? .null,
+                                .int(d.hidesChannel ? 1 : 0), .real(ts)])
+            }
         }
     }
 
@@ -660,8 +783,59 @@ public final class Store: Sendable {
         }
     }
 
-    public func undoDismissal(videoId: String) throws {
-        try db.withLock { db in try db.execute("DELETE FROM dismissal WHERE video_id = ?", [.text(videoId)]) }
+    public func undoDismissal(videoId: String, at now: Date = .now) throws {
+        try db.withLock { db in
+            try db.transaction {
+                let existing = try db.query("SELECT at FROM dismissal WHERE video_id = ?", [.text(videoId)]) { $0.real(0) }.first ?? nil
+                try db.execute("DELETE FROM dismissal WHERE video_id = ?", [.text(videoId)])
+                try Self.writeTombstone(db, kind: .dismissal, itemId: videoId, existingTimestamp: existing, at: now)
+            }
+        }
+    }
+
+    // MARK: Device Sync
+
+    public func tombstones() throws -> [SyncTombstone] {
+        try db.withLock { try $0.tombstones() }
+    }
+
+    public func syncSnapshot(exportedAt: Date = .now) throws -> SyncSnapshot {
+        try db.withLock { try $0.syncSnapshot(exportedAt: exportedAt.timeIntervalSince1970) }
+    }
+
+    /// Keep the lock across the entire merge. A watch saved between a read and a separate apply would be lost.
+    @discardableResult
+    public func mergeSync(with incoming: SyncSnapshot) throws -> (snapshot: SyncSnapshot, changes: SyncChangeSummary) {
+        try db.withLock { db in
+            try db.transaction {
+                let local = try db.syncSnapshot(exportedAt: incoming.exportedAt)
+                let merged = SyncMerge.merge(local, incoming)
+                let delta = SyncDelta(from: local, to: merged)
+                try db.apply(delta)
+                return (merged, delta.summary)
+            }
+        }
+    }
+
+    /// Replaces the synced state without rewriting unchanged rows.
+    public func applySync(_ snapshot: SyncSnapshot) throws {
+        let canonical = SyncMerge.canonical(snapshot)
+        try db.withLock { db in
+            try db.transaction {
+                let local = try db.syncSnapshot(exportedAt: canonical.exportedAt)
+                try db.apply(SyncDelta(from: local, to: canonical))
+            }
+        }
+    }
+
+    private static func writeTombstone(_ db: SQLite, kind: SyncKind, itemId: String,
+                                       existingTimestamp: Double?, at now: Date) throws {
+        let floor = existingTimestamp.map { $0 + 0.001 } ?? -.greatestFiniteMagnitude
+        let deletedAt = max(now.timeIntervalSince1970, floor)
+        try db.execute("""
+            INSERT INTO sync_tombstone(kind, item_id, deleted_at) VALUES (?, ?, ?)
+            ON CONFLICT(kind, item_id) DO UPDATE SET deleted_at = MAX(deleted_at, excluded.deleted_at)
+            """, [.text(kind.rawValue), .text(itemId), .real(deletedAt)])
     }
 
     public func counts() throws -> (channels: Int, history: Int) {

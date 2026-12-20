@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 import Testing
 import MatineeKit
@@ -53,3 +54,4 @@ private func fake(env: [String: String]) -> WorkerClient {
     }
     await w.shutdown()
 }
+#endif

@@ -130,7 +130,7 @@ final class Navigator {
                                         playerPresented: self.player?.isPresented ?? false,
                                         textFieldFocused: window?.firstResponder is NSText,
                                         hasRoute: !(self.paths[self.section]?.isEmpty ?? true),
-                                        playerNeedsAccount: self.player?.phase == .failed(.needsAccount),
+                                        playerNeedsAccount: { if case .failed(let f) = self.player?.phase { f.wantsBrowser } else { false } }(),
                                         qualityMenuOpen: self.player?.menuIndex != nil,
                                         panelOpen: self.player?.panelOpen ?? false,
                                         playerMini: self.player?.isMini ?? false,

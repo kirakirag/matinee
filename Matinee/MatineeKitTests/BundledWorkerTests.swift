@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 import Testing
 
@@ -9,3 +10,4 @@ import Testing
     let bundled = try Data(contentsOf: matinee.appending(path: "Matinee/Runtime.bundle/matinee_worker.py"))
     #expect(bundled == source, "run: cp Matinee/Worker/matinee_worker.py Matinee/Matinee/Runtime.bundle/")
 }
+#endif

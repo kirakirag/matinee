@@ -1,20 +1,34 @@
 # Matinee
 
-Matinee is a native macOS client for watching YouTube without an account. It is written in Swift and SwiftUI, plays video inside its own window with libmpv, and uses yt-dlp to find streams. You can drive all of it from the keyboard.
+Matinee is a native YouTube client for Mac, iPhone and iPad. It works without a YouTube account. Both apps use SwiftUI and yt-dlp. The Mac player uses libmpv and supports keyboard navigation throughout the app. The iPhone and iPad player uses AVPlayer.
 
 It started as a replacement for FreeTube. FreeTube is an Electron app: opening a video took a visible moment, videos often failed to load, and it never looked like a Mac app. Matinee keeps only the parts of FreeTube that were in daily use and tries to do those well.
 
 ## Install
 
-You need a Mac with Apple Silicon and macOS 27 or later. In Terminal:
+The Mac release requires Apple Silicon and macOS 27 or later. Run this command in Terminal.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/kirakirag/matinee/main/install.sh | sh
 ```
 
-This downloads the latest release, checks it against its SHA-256 and copies Matinee.app to `/Applications`. Run the same command to update. Quit Matinee first; your subscriptions and history stay where they are.
+Quit Matinee before updating. The same command checks the release checksum and app signature before replacing `/Applications/Matinee.app`. Your subscriptions and history stay where they are.
 
 The app is signed with a self-signed certificate rather than an Apple Developer ID, and it isn't notarized. That's fine with this command, because curl doesn't mark the download as quarantined. If you download `Matinee.zip` from the releases page with a browser instead, macOS blocks it until you allow it under System Settings → Privacy & Security.
+
+For iPhone or iPad, [sign and install Matinee with your own Apple account](#building-for-ios). The release ZIP is for Mac.
+
+## Bring your library over
+
+- On the Mac, open Settings with ⌘,. Use **Import YouTube Subscriptions…** with the CSV from Google Takeout or FreeTube. Existing channels keep their names and avatars.
+- Choose **Import YouTube History…** with your Google Takeout watch history in JSON format. These watches teach For You and stay separate from History.
+- To bring both subscriptions and watch history over from FreeTube, quit both apps and use `matinee-import` on a copy of the FreeTube data folder. [AGENTS.md](AGENTS.md) has the export and import steps. These watches appear in History.
+
+## Sync devices
+
+On the same network or Tailscale, choose **Settings → Sync → Add Device** on both devices. Scan the displayed code with the iPhone or iPad, or enter the code manually. Pairing shares subscriptions, watch history and resume positions, dismissals and recent playlists. Downloads, settings and Takeout's separate recommendation history stay on each device.
+
+For a one-time transfer, `matinee-import --export <copied-database> <output.matinee>` reads a database copy. Use SQLite's `.backup` command to include the latest writes. The exported file contains personal library data in plain JSON. Open it in Matinee on the other device, check the preview and choose **Merge**.
 
 ## What's in it
 
@@ -24,8 +38,8 @@ The window has a sidebar with one section per tab:
 - Subscriptions: the newest videos from the channels you follow, newest first. The feed is built from each channel's public RSS feed, opens straight from a local cache and refreshes in the background.
 - History: every video you played, with how far you got. A partly watched video resumes where you stopped.
 - Playlists: YouTube playlists opened from a link or from a channel page. They play in order and advance on their own. Matinee doesn't make or edit playlists of its own.
-- Downloads: videos saved for offline viewing, kept in `~/Movies/Matinee` together with their subtitles.
-- For You: recommendations ranked on your Mac (see below).
+- Downloads: videos and subtitles saved for offline viewing in `~/Movies/Matinee` on Mac and in the app on iOS. Finished videos are removed after watching. A storage limit removes the least recently used copies first, keeping the video playing and the one just saved.
+- For You: recommendations ranked on your device (see below).
 - Settings.
 
 Channel pages are deliberately small: the latest videos, the channel's playlists, and a subscribe button.
@@ -38,7 +52,7 @@ Some other things Matinee does:
 - The player can show a video's top comments in a side panel. This is off by default and read-only.
 - Some videos won't play without a YouTube account (age-restricted, members-only, or "confirm you're not a bot"). For those, the player says so and offers to open the video in Brave, in the browser profile you choose in Settings.
 
-## Keyboard
+## Mac keyboard shortcuts
 
 Key presses are handled in the window before they reach the menu bar, so holding an arrow key through a long list doesn't queue up lag. Shortcuts follow the physical key, so they also work with a non-Latin keyboard layout.
 
@@ -102,9 +116,9 @@ In the player:
 
 Leaving the player (Escape, C, another section) keeps the video playing in a corner while you browse. Click the mini player or press ⌘P to bring it back; its ✕ or ⌘W stops the video. With no video playing, ⌘W closes the window.
 
-## Settings file
+## Mac settings file
 
-Every setting is also kept in `~/.config/matinee/settings.json`, so you or a script or coding agent can change them as text. Matinee rewrites the file when you change something in Settings and applies an edit to it at once, with no restart. A key you leave out keeps its value. Unknown keys and values of the wrong type are skipped, and Matinee tells you which. If the file isn't valid JSON, nothing changes until you fix it.
+You can edit these preferences in `~/.config/matinee/settings.json`. Matinee rewrites the file when you change a preference in Settings and applies edits without a restart. A key you leave out keeps its value. Unknown keys and values of the wrong type are skipped, and Matinee tells you which. If the file isn't valid JSON, nothing changes until you fix it.
 
 ```json
 {
@@ -113,6 +127,7 @@ Every setting is also kept in `~/.config/matinee/settings.json`, so you or a scr
   "dearrowThumbnails" : true,
   "dearrowTitles" : true,
   "defaultQuality" : 0,
+  "downloadLimitGB" : 0,
   "headGestures" : false,
   "localModels" : true,
   "openglPlayback" : false,
@@ -134,20 +149,22 @@ Every setting is also kept in `~/.config/matinee/settings.json`, so you or a scr
 
 `defaultQuality` is the highest resolution to play: 2160, 1440, 1080, 720 or 480, or 0 for the best available. `braveProfile` is the Brave profile folder name, such as `Profile 1`; empty means the default profile. `subtitleLanguage` and `audioLanguage` are language codes such as `en` or `pt-BR`, set by the player's V and A menus. An empty `subtitleLanguage` means subtitles are off; an empty `audioLanguage` plays each video in its original language.
 
+`downloadLimitGB` accepts 5, 16 or 32 GB, or 0 for no limit. The limit uses decimal gigabytes.
+
 ## Recommendations without an account
 
-YouTube's recommendations depend on a signed-in account. Matinee builds its own on your Mac instead.
+Matinee builds recommendations on your device.
 
 Up next is the list of suggestions from the watch page of the video you're playing. For You collects the suggestions next to your last 20 watches and ranks them by how much each one resembles what you actually watched. Videos and channels you mark "not interested" drop out, and similar ones move down.
 
-With Local AI ranking turned on (the default), Matinee downloads two models from Hugging Face once and runs them on the Mac's GPU through [MLX](https://github.com/ml-explore/mlx-swift):
+On Mac, Local AI ranking is on by default. Matinee downloads two models from Hugging Face once and runs them on the Mac's GPU through [MLX](https://github.com/ml-explore/mlx-swift).
 
 - [multilingual-e5-large](https://huggingface.co/intfloat/multilingual-e5-large) (2.2 GB, MIT) embeds each video's title and description.
 - [JevK5](https://huggingface.co/alibiserikbay/JevK5) (8 GB, Apache-2.0), a fine-tune of Qwen3.5-4B, reads a short profile of your subscriptions, recent watches and dismissals, then reorders the top 40.
 
 The list appears right away and is refined in the background. When something has changed, Matinee re-ranks after the Mac has sat untouched for 10 minutes and nothing is playing, and it stops the moment you come back. Closing the window doesn't quit the app, so this keeps working with the window closed.
 
-To give it more history to learn from, export your YouTube watch history with [Google Takeout](https://takeout.google.com) in JSON format and choose "Import YouTube History…" in Settings.
+On iPhone and iPad, Local AI ranking is opt-in. The smaller models use about 2.9 GB. Downloads wait for Wi-Fi unless you allow cellular data. Refinement waits during playback and can be skipped for low power, memory or temperature. The simulator skips local AI.
 
 YouTube only sees which watch pages Matinee loads. It never sees an account, cookies, or the ranking.
 
@@ -157,29 +174,79 @@ YouTube only sees which watch pages Matinee loads. It never sees an account, coo
 
 The app and everything it starts run in the macOS App Sandbox. It can reach the network, read and write `~/Movies` and `~/.config/matinee`, and read a file you pick yourself (the Takeout imports). Nothing else outside its container.
 
-- `Matinee/Matinee` holds the SwiftUI app, and `Matinee/MatineeKit` the testable core: the SQLite store, feed, search, the key maps, ranking, SponsorBlock and DeArrow.
+- `Matinee/Matinee` and `Matinee/MatineeiOS` hold the platform-specific views and players. `Matinee/SharedUI` contains shared screen models and download controllers. `Matinee/SharedAI` contains the local model runtime and text caching.
+- `Matinee/MatineeKit` holds the SQLite store, feed, search, ranking, sync, worker protocol, SponsorBlock and DeArrow.
 - `Matinee/Worker/matinee_worker.py` is a long-running yt-dlp process that the app talks to over stdin and stdout in JSON lines. It resolves streams, searches, lists channels and playlists, and downloads. It runs on a bundled Python, with a URL allowlist, and nothing derived from network data ever picks a program to run.
-- yt-dlp solves YouTube's JavaScript challenges with Deno, using Deno's default no-permission sandbox.
+- On Mac, yt-dlp uses Deno. On iOS, `Matinee/Worker/ios_worker.py` runs with embedded CPython, and background URLSession transfers and AVFoundation handle downloads.
 - libmpv runs inside the app and draws into the app's own view. `Scripts/mpv/` has the two patches that make that work.
 - No web view renders anything from the network.
 
 ## Building
 
-You need an Apple Silicon Mac with macOS 27 and Xcode 27. Add Xcode's Metal toolchain once with `xcodebuild -downloadComponent MetalToolchain`. The mpv and ffmpeg scripts copy the pinned Homebrew versions; they list anything missing and install nothing themselves.
+You need an Apple Silicon Mac with macOS 27 and Xcode 27. Add Xcode's Metal toolchain once with `xcodebuild -downloadComponent MetalToolchain`. The Mac build uses a patched libmpv, Homebrew libraries and FFmpeg. The scripts list missing dependencies.
 
 ```sh
-Scripts/fetch_runtime.sh          # Python, yt-dlp and Deno, checked against Scripts/runtime.lock
+Scripts/fetch_runtime.sh          # Python, yt-dlp and Deno, checked against pinned hashes
 Scripts/build_mpv.sh              # libmpv with Matinee's patches, into Mpv.bundle
 Scripts/bundle_ffmpeg.sh          # ffmpeg, which yt-dlp uses to merge downloads
 Scripts/make_signing_identity.sh  # once: a stable local code-signing identity
 Scripts/install_app.sh            # Release build, signed, installed to /Applications
 ```
 
-For development, open `Matinee/Matinee.xcodeproj` and run the Matinee scheme. The tests run in Xcode (MatineeKitTests), and the worker's tests run with `python3 -m unittest test_matinee_worker` from `Matinee/Worker`.
+For development, run the first three scripts, open `Matinee/Matinee.xcodeproj` and run the `Matinee` scheme. The last two scripts are for a signed local installation.
 
-Moving from YouTube? Export your subscriptions with [Google Takeout](https://takeout.google.com) and choose "Import YouTube Subscriptions…" in Settings, then pick `subscriptions.csv`.
+`Scripts/install_app.sh --check` builds an ad hoc signed release and verifies the app and its helpers without installing it. It warns if a library targets a newer macOS than the app.
 
-Moving from FreeTube? `matinee-import` copies FreeTube's subscriptions and watch history into Matinee's database. Point it at a copy of FreeTube's data folder, not the live one; AGENTS.md has the commands.
+If Homebrew shipped a newer build of dav1d, HarfBuzz, Little CMS, libunibreak or SVT-AV1, run `Scripts/build_mpv.sh --compat` followed by `Scripts/bundle_ffmpeg.sh`. This option needs CMake. It rebuilds only the affected libraries for macOS 27.0 using the installed Homebrew recipes’ source archives and checksums. Homebrew’s copies stay in place. Run `--check` again and test playback on the oldest supported Mac before distributing a release.
+
+### Building for iOS
+
+Use an Apple Silicon Mac with Xcode 27, its Metal toolchain (see [Building](#building)), and an iPhone or iPad running iOS or iPadOS 27. The Mac app, mpv and Homebrew are optional.
+
+1. In **Xcode → Settings → Apple Accounts**, sign in with your Apple account. A free Personal Team works. Select your team and use **Manage Certificates → + → Apple Development** if you need a signing certificate.
+2. Connect and unlock your device. Trust this Mac and pair the device in Xcode. Enable **Settings → Privacy & Security → Developer Mode** on the device and follow the restart prompts. See [Apple’s device setup guide](https://developer.apple.com/documentation/xcode/running-your-app-on-simulated-or-physical-devices).
+3. From a Terminal window on your Mac, run the following for a new checkout.
+
+```sh
+git clone https://github.com/kirakirag/matinee.git
+cd matinee
+Scripts/install_ios.py
+```
+
+The script selects the connected device and signing team when each is unambiguous. Xcode can register the device and create a provisioning profile with Apple. The script prepares Python, builds the Release app, checks the signature and profile, and installs it in place. Once set up, you can run it from Terminal with the project closed.
+
+- If you have several devices or teams, pass `--device "My iPhone"` or `--team TEAM_ID`. Run `xcrun devicectl list devices` to find your device.
+- To update an existing build, use the same team and bundle ID every time. Pass `--bundle-id com.example.matinee` with your existing ID if you previously installed through Xcode. Otherwise the script chooses a stable ID for your team.
+- To check signing without installing, add `--build-only`. To use only existing signing assets, add `--no-provisioning-updates`.
+- For updates, run `git pull --ff-only` in the checkout and rerun the same installer command. [Personal Team profiles expire after seven days](https://developer.apple.com/help/account/basics/about-your-developer-account). Rerun the installer with automatic signing to renew.
+
+#### Using an existing certificate
+
+If you have your own `.p12`, [import it into Keychain Access](https://developer.apple.com/documentation/xcode/sharing-your-teams-signing-certificates). An iPhone requires an Apple-issued identity with its private key and a [provisioning profile](https://developer.apple.com/help/account/provisioning-profiles/create-a-development-provisioning-profile) that covers the app, certificate and device. Install your manual development profile in Xcode. Replace the example values below with your own.
+
+```sh
+Scripts/install_ios.py --team TEAM_ID --bundle-id com.example.matinee \
+  --profile "My development profile" --identity "Apple Development"
+```
+
+`--profile` accepts the installed manual profile’s name or UUID. `--identity` accepts a Keychain identity or its fingerprint from `security find-identity -v -p codesigning`. For an Xcode-managed profile, omit both options and use automatic signing. Keep certificates, passwords, profiles and signed iOS builds out of the repository. The script uses Keychain and leaves the project’s signing settings unchanged.
+
+#### Using Xcode directly
+
+Run `Scripts/fetch_runtime_ios.sh` from the project root. It verifies the Python archives and wheels and prepares `Matinee/iOSRuntime`. Open `Matinee/Matinee.xcodeproj`, choose `MatineeiOS` and run on an iOS 27 simulator. For a physical device, choose your team under **Signing & Capabilities** and set `MATINEE_IOS_BUNDLE_ID` in **Build Settings** to a unique ID for your team.
+
+### Tests
+
+Both app schemes run `MatineeKitTests` with ⌘U. The `MatineeKit` scheme can run core tests without bundling an app. From the project root, choose an installed simulator from `xcrun simctl list devices available` and substitute its name below.
+
+```sh
+xcodebuild -project Matinee/Matinee.xcodeproj -scheme MatineeKit -destination 'platform=macOS' test
+xcodebuild -project Matinee/Matinee.xcodeproj -scheme MatineeiOS -destination 'platform=iOS Simulator,name=iPhone 18 Pro' test
+python3 -I Matinee/Worker/test_matinee_worker.py
+python3 -m unittest discover -s Scripts -p 'test_install_ios.py'
+```
+
+The Mac suite checks that the worker in `Runtime.bundle` matches `Matinee/Worker/matinee_worker.py`. Run `Scripts/fetch_runtime.sh` once and refresh the copy when editing that script. The worker subprocess tests run on Mac. Pipe-based worker tests run on both platforms. Tests requiring Apple's on-device title model skip when the model cannot load.
 
 ## Credits
 

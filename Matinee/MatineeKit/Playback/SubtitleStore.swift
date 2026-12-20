@@ -71,13 +71,15 @@ public struct SubtitleStore: Sendable {
             if i > 0 { try? await Task.sleep(for: gap) }
             if Task.isCancelled { break }
             do {
-                try await srt(of: track).write(to: dir.appending(path: Self.fileName(videoId: videoId, track: track)), options: .atomic)
+                let data = try await srt(of: track)
+                try Task.checkCancellation()
+                try data.write(to: dir.appending(path: Self.fileName(videoId: videoId, track: track)), options: .atomic)
                 done.append(track)
             } catch SubtitleError.throttled {
                 break
             } catch {}
         }
-        if !done.isEmpty, let list = try? JSONEncoder().encode(done) {
+        if !Task.isCancelled, !done.isEmpty, let list = try? JSONEncoder().encode(done) {
             try? list.write(to: Self.listFile(videoId: videoId, in: dir), options: .atomic)
         }
         return done
@@ -93,7 +95,7 @@ public struct SubtitleStore: Sendable {
         }
     }
 
-    /// `<id>.<lang>[.auto].srt`. Starts with the id, so deleting a download's `<id>.*` files takes these too.
+    /// `<id>.<lang>[.auto].srt`, also recognized by DownloadFiles.removeAll.
     static func fileName(videoId: String, track: SubtitleTrack) -> String {
         let lang = track.lang.filter { $0.isLetter || $0.isNumber || $0 == "-" }.prefix(35)
         return "\(videoId).\(lang)\(track.auto ? ".auto" : "").srt"

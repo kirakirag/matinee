@@ -56,7 +56,7 @@ struct DownloadsView: View {
     private func refresh() async {
         let done = manager.items.filter { $0.state == .done }
         missing = await Task.detached {
-            Set(done.filter { LocalCopy.file(for: $0, exists: { FileManager.default.fileExists(atPath: $0.path) }) == nil }.map(\.videoId))
+            Set(done.filter { LocalCopy.file(for: $0) == nil }.map(\.videoId))
         }.value
         let ids = manager.items.map(\.videoId).filter { branding[$0] == nil }
         guard !ids.isEmpty else { return }

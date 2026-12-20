@@ -5,6 +5,7 @@ import SwiftUI
 struct PlaylistsSection: View {
     let store: Store
     @Environment(Navigator.self) private var nav
+    @Environment(SyncController.self) private var sync: SyncController?
 
     @State private var recents: [RecentPlaylist] = []
     @State private var loaded = false
@@ -14,11 +15,13 @@ struct PlaylistsSection: View {
     @State private var listFocus = 0
     @State private var removing: RecentPlaylist?
     @FocusState private var fieldFocused: Bool
+    @Environment(\.titleBarLeading) private var titleBarLeading
 
     var body: some View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 4) {
                 TextField("Playlist link", text: $link)
+                    .padding(.leading, titleBarLeading)
                     .textFieldStyle(.roundedBorder)
                     .focused($fieldFocused)
                     .onSubmit { submit() }
@@ -45,6 +48,7 @@ struct PlaylistsSection: View {
             }
         }
         .onChange(of: link) { message = nil }
+        .onChange(of: sync?.playlistRevision) { if nav.section == .playlists { Task { await reload() } } }
         .onChange(of: nav.deleteRequest) {
             guard nav.section == .playlists, nav.paths[.playlists]?.isEmpty ?? true,
                   let p = recents.first(where: { $0.id == selection }) else { return }

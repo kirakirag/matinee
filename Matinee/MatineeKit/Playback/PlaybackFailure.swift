@@ -1,7 +1,11 @@
 import Foundation
 
 public enum PlaybackFailure: Equatable, Sendable {
-    case needsAccount, unavailable(String), network, timedOut, other(String)
+    /// `blockedNetwork`: YouTube's bot check, which follows the connection (a VPN, mobile data), not the video.
+    case needsAccount, blockedNetwork, unavailable(String), network, timedOut, other(String)
+
+    /// Both are played by opening the video where the user is signed in (the Mac offers Brave).
+    public var wantsBrowser: Bool { self == .needsAccount || self == .blockedNetwork }
 
     public static func classify(_ error: any Error) -> PlaybackFailure {
         guard let workerError = error as? WorkerError else { return .other(error.localizedDescription) }
@@ -16,6 +20,7 @@ public enum PlaybackFailure: Equatable, Sendable {
     private static func classify(message: String) -> PlaybackFailure {
         let text = message.lowercased()
         func has(_ needles: String...) -> Bool { needles.contains { text.contains($0) } }
+        if has("not a bot") { return .blockedNetwork }
         if has("sign in to confirm", "age-restricted", "members-only", "join this channel", "login required", "use --cookies") {
             return .needsAccount
         }
@@ -29,6 +34,7 @@ public enum PlaybackFailure: Equatable, Sendable {
     public var message: String {
         switch self {
         case .needsAccount: "This video won't play without a YouTube account"
+        case .blockedNetwork: "YouTube is blocking this connection. A VPN or mobile data often causes this."
         case .unavailable(let s): s
         case .network: "Can't reach YouTube. Check your connection."
         case .timedOut: "YouTube took too long to answer."

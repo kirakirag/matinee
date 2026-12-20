@@ -1,11 +1,11 @@
 import Foundation
 import Testing
-import MatineeKit
+@testable import MatineeKit
 
 private let fixtureChannelId = "UCq2fDk8Tn3ZbWm0yLpXeR7A"
 
 private func fixture(channelId: String, tag: String) throws -> Data {
-    let url = URL(filePath: #filePath).deletingLastPathComponent().appending(path: "Fixtures/feed_channel.xml")
+    let url = try testFixture("feed_channel.xml")
     // Video ids are the store's primary key, so each channel needs its own.
     let xml = try String(contentsOf: url, encoding: .utf8)
         .replacingOccurrences(of: fixtureChannelId, with: channelId)
@@ -137,7 +137,127 @@ private actor Validated {
 
 @Test func plainFetchSendsNoValidators() async throws {
     let store = try Store.inMemory()
-    try store.saveFeedValidators(FeedService.Validators(etag: "\"x\"", lastModified: nil), channelId: chan(1).id)
+    try store.replaceFeed(channelId: chan(1).id, videos: [], fetchedAt: .now, validators: .init(etag: "\"x\"", lastModified: nil))
     let result = await FeedService(store: store, fetch: fakeFetch()).refresh(channels: [chan(1)])
     #expect(result.updated == 1)
+    #expect(try store.feedValidators(channelId: chan(1).id) == nil)
 }
+
+struct FeedCacheTests {
+    @Test func unrelatedOrUnusableResponsesCannotEraseTheCache() async throws {
+        let store = try Store.inMemory()
+        let channel = chan(1)
+        try store.upsert([channel])
+        let validators = FeedService.Validators(etag: "original", lastModified: nil)
+        let initial = FeedService(store: store, conditionalFetch: { url, _ in
+            .fresh(try fixture(channelId: channelId(of: url), tag: "AAAAAA"), validators)
+        })
+        _ = await initial.refresh(channels: [channel])
+        let before = try store.feed()
+        #expect(before.count == 2)
+        for data in [Data("<html><body>Unavailable</body></html>".utf8),
+                     Data("<feed><entry><title>Missing ID</title></entry></feed>".utf8),
+                     try fixture(channelId: chan(2).id, tag: "BBBBBB")] {
+            let service = FeedService(store: store, fetch: { _ in data })
+            #expect(await service.refresh(channels: [channel]).failed == [channel.id])
+            #expect(try store.feed() == before)
+            #expect(try store.feedValidators(channelId: channel.id) == validators)
+        }
+        let empty = FeedService(store: store, fetch: { _ in Data("<feed/>".utf8) })
+        #expect(await empty.refresh(channels: [channel]).updated == 1)
+        #expect(try store.feed().isEmpty)
+    }
+
+    @Test func failedValidatorWriteRollsBackVideosToo() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appending(path: "feed.sqlite")
+        let store = try Store(path: url)
+        let channel = chan(1)
+        try store.upsert([channel])
+        _ = await FeedService(store: store, fetch: fakeFetch()).refresh(channels: [channel])
+        let before = try store.feed()
+        let database = try SQLite(path: url.path)
+        try database.execute("""
+            CREATE TRIGGER reject_validator BEFORE INSERT ON feed_validator
+            BEGIN SELECT RAISE(ABORT, 'failed to save response'); END
+            """)
+        let service = FeedService(store: store, conditionalFetch: { url, _ in
+            .fresh(try fixture(channelId: channelId(of: url), tag: "BBBBBB"), .init(etag: "v2", lastModified: nil))
+        })
+        #expect(await service.refresh(channels: [channel]).failed == [channel.id])
+        #expect(try store.feed() == before)
+        #expect(try store.feedValidators(channelId: channel.id) == nil)
+    }
+
+    @Test func cancellingARefreshDiscardsLateDataAndStopsScheduling() async throws {
+        let store = try Store.inMemory()
+        let channels = (1...10).map(chan)
+        try store.upsert(channels)
+        let calls = Recorder()
+        let (started, signal) = AsyncStream<Void>.makeStream()
+        let service = FeedService(store: store, fetch: { url in
+            await calls.add(url)
+            signal.yield(())
+            try? await Task.sleep(for: .seconds(2))
+            return try fixture(channelId: channelId(of: url), tag: String(channelId(of: url).suffix(6)))
+        }, maxConcurrent: 1)
+        let refresh = Task { await service.refresh(channels: channels) }
+        var iterator = started.makeAsyncIterator()
+        await iterator.next()
+        refresh.cancel()
+        let result = await refresh.value
+        #expect(result.updated == 0)
+        #expect(result.failed.isEmpty)
+        #expect(await calls.urls.count == 1)
+        #expect(try store.feed().isEmpty)
+    }
+}
+
+#if os(macOS) || os(iOS)
+@MainActor struct FeedModelTests {
+    @Test func updatingProgressDoesNotRefetchTheFeed() async throws {
+        let store = try Store.inMemory()
+        try store.upsert([chan(1)])
+        let calls = Recorder()
+        let service = FeedService(store: store, fetch: { url in
+            await calls.add(url)
+            return try fixture(channelId: channelId(of: url), tag: "AAAAAA")
+        })
+        let model = FeedModel(store: store, service: service, dearrow: DeArrowService(store: store) { _ in Data("{}".utf8) })
+        await model.load()
+        let first = try #require(model.rows.first)
+        try store.upsert([HistoryEntry(videoId: first.id, title: first.title, channelId: nil, channelName: "",
+                                       lengthSeconds: 100, publishedAt: nil, watchedAt: .now, positionSeconds: 25)])
+        await model.reloadProgress()
+        #expect(model.rows.first?.progress == 0.25)
+        #expect(await calls.urls.count == 1)
+    }
+
+    @Test func reopeningAChannelResumesAnInterruptedLoadAndSkipsEmptyPages() async throws {
+        let store = try Store.inMemory()
+        let pipes = WorkerPipes()
+        let worker = WorkerClient(connect: { pipes.connection }, firstTimeout: .seconds(2), parallel: 2)
+        let model = ChannelModel(store: store, worker: worker, dearrow: DeArrowService(store: store) { _ in Data("{}".utf8) },
+                                 ref: .handle("@test"), name: nil, fetch: fakeFetch())
+        model.load()
+        let first = try await pipes.next()
+        model.cancel()
+        model.load()
+        let second = try await pipes.next()
+        try pipes.send(#"{"rid":\#(first.rid),"ok":true,"channel_id":"\#(chan(2).id)","entries":[],"done":true}"#)
+        try pipes.send(#"{"rid":\#(second.rid),"ok":true,"channel_id":"\#(chan(1).id)","cursor":1,"entries":[],"done":false}"#)
+        let more = try await pipes.next()
+        #expect(more.op == "more")
+        try pipes.send(#"{"rid":\#(more.rid),"ok":true,"entries":[{"kind":"playlist","id":"PLaaaaaaaaaa"}],"done":true}"#)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while (model.isLoadingVideos || model.isLoadingPlaylists), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(model.channelId == chan(1).id)
+        #expect(model.videoRows.count == 2)
+        #expect(model.playlists.map(\.id) == ["PLaaaaaaaaaa"])
+        await worker.shutdown()
+    }
+}
+#endif

@@ -11,7 +11,7 @@ struct PlaybackFailureTests {
     }
 
     @Test func botCheckNeedsAccount() {
-        #expect(classify("Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication.") == .needsAccount)
+        #expect(classify("Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication.") == .blockedNetwork)
     }
 
     @Test func membersOnlyNeedsAccount() {

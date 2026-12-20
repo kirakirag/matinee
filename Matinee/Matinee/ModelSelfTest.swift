@@ -17,6 +17,26 @@ enum ModelSelfTest {
         let firstPromptTokens: [Int]
     }
 
+    /// The iPhone's judge (MatineeiOS/LocalModels.swift), for `-modelselftestJudge 4bit`.
+    static let judge4bit = ModelSpec(
+        repo: "mlx-community/JevK5-chat-mlx-4bit",
+        revision: "a5a8e9e3d0eadea0ab4a8def2ec337d681b4ab82",
+        files: ["config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json",
+                "model.safetensors", "model.safetensors.index.json"],
+        needsWrappedQwen35: true
+    )
+
+    private static func fetch(_ spec: ModelSpec, into dir: URL) async throws -> URL {
+        if FileManager.default.fileExists(atPath: dir.appending(path: ".complete").path) { return dir }
+        for file in try await HubFile.list(spec) {
+            print("MODELSELFTEST fetching \(file.path)"); fflush(stdout)
+            try await file.fetch(into: dir) { _ in }
+        }
+        if spec.needsWrappedQwen35 { try ModelConfig.declareTextModel(in: dir) }
+        try Data().write(to: dir.appending(path: ".complete"))
+        return dir
+    }
+
     static func run(_ models: LocalModels) async {
         var line: [String: Any] = [:]
         do {
@@ -53,12 +73,18 @@ enum ModelSelfTest {
             }
             line["e5_dimension"] = vectors["0"]?.count ?? 0
 
-            let tokenizer = try await TransformersTokenizerLoader().load(from: models.directory(LocalModels.judge))
+            // `-modelselftestJudge 4bit` checks the iPhone's 4-bit conversion of the judge against the same reference.
+            var judgeDirectory = models.directory(LocalModels.judge)
+            if UserDefaults.standard.string(forKey: "modelselftestJudge") == "4bit" {
+                judgeDirectory = try await fetch(Self.judge4bit, into: models.directory(Self.judge4bit))
+                line["judge_model"] = Self.judge4bit.repo
+            }
+            let tokenizer = try await TransformersTokenizerLoader().load(from: judgeDirectory)
             let first = ref.candidates[0]
             line["tokens_match"] = tokenizer.encode(text: JudgePrompt.prompt(profile: profile, candidate: (first.title, first.channel, first.seconds)),
                                                     addSpecialTokens: false) == ref.firstPromptTokens
 
-            let judge = JevJudge(directory: models.directory(LocalModels.judge))
+            let judge = JevJudge(directory: judgeDirectory)
             start = ContinuousClock.now
             let logits = try await judge.logits(profile: profile, candidates: ref.candidates.map { ($0.id, $0.title, $0.channel, $0.seconds) })
             line["judge_seconds"] = (ContinuousClock.now - start) / .seconds(1)
@@ -66,6 +92,11 @@ enum ModelSelfTest {
             let swiftOrder = ref.candidates.sorted { logits[$0.id]! > logits[$1.id]! }.map(\.id)
             let pythonOrder = ref.candidates.sorted { $0.logit > $1.logit }.map(\.id)
             line["judge_top10_shared"] = Set(swiftOrder.prefix(10)).intersection(pythonOrder.prefix(10)).count
+            line["judge_top20_shared"] = Set(swiftOrder.prefix(20)).intersection(pythonOrder.prefix(20)).count
+            let pythonRank = Dictionary(uniqueKeysWithValues: pythonOrder.enumerated().map { ($1, Double($0)) })
+            let n = Double(swiftOrder.count)
+            let d2 = swiftOrder.enumerated().reduce(0.0) { $0 + pow(Double($1.offset) - pythonRank[$1.element]!, 2) }
+            line["judge_spearman"] = 1 - 6 * d2 / (n * (n * n - 1))
             // Python's 10th-best verdict: a difference within 0.25 of it is bf16 rounding, not disagreement.
             line["judge_10th_logit_py"] = ref.candidates.map(\.logit).sorted(by: >)[9]
             line["judge_top10_differs"] = Set(swiftOrder.prefix(10)).symmetricDifference(pythonOrder.prefix(10)).sorted().map { id in

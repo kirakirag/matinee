@@ -3,6 +3,7 @@ import SwiftUI
 /// The current video while the player is dismissed. Click it, or Return when it has focus, to go back.
 struct NowPlayingBanner: View {
     @Environment(PlaybackController.self) private var player: PlaybackController?
+    @Environment(\.titleBarLeading) private var titleBarLeading
 
     var body: some View {
         if let player, let item = player.item, !player.isPresented, !player.isMini {
@@ -17,6 +18,7 @@ struct NowPlayingBanner: View {
                     Image(systemName: "play.fill").foregroundStyle(.secondary)
                 }
                 .padding(.horizontal, 12).padding(.vertical, 6)
+                .padding(.leading, titleBarLeading)
                 .contentShape(.rect)
             }
             .buttonStyle(.plain)

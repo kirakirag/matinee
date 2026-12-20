@@ -162,6 +162,19 @@ struct SubtitleStoreTests {
         #expect(!FileManager.default.fileExists(atPath: dir.path))
     }
 
+    @Test func deletingWhileFetchingDoesNotRecreateSubtitles() async throws {
+        let saved = directory(), body = body
+        try FileManager.default.createDirectory(at: saved, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: saved) }
+        let store = SubtitleStore(directory: saved) { _ in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return (body, 200)
+        }
+        let task = Task { await store.save(videoId: "aaaaaaaaaaa", tracks: [sub("en")], in: saved) }
+        #expect(await task.value.isEmpty)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: saved.path).isEmpty)
+    }
+
     @Test func aDownloadsTracksAreSavedAndShownWithoutTheNetwork() async throws {
         let cache = directory(), saved = directory(), calls = Counter(), body = body
         try FileManager.default.createDirectory(at: saved, withIntermediateDirectories: true)

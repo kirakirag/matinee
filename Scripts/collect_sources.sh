@@ -55,7 +55,8 @@ done
 
 curl -fsSL -o "$dir/mpv-$MPV_VERSION.tar.gz" "https://github.com/mpv-player/mpv/archive/refs/tags/v$MPV_VERSION.tar.gz"
 mkdir "$dir/mpv-patches"
-cp Scripts/mpv/*.patch Scripts/build_mpv.sh Scripts/bundle_mpv.sh "$dir/mpv-patches/"
+cp Scripts/mpv/*.patch Scripts/build_mpv.sh Scripts/bundle_mpv.sh Scripts/rebuild_mpv_dependency.sh \
+    Scripts/build-common.sh Scripts/macos-targets.awk "$dir/mpv-patches/"
 echo "mpv $MPV_VERSION"
 
 mkdir -p dist
