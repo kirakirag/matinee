@@ -3,7 +3,11 @@ import Foundation
 /// Parses a channel's YouTube Atom feed (`/feeds/videos.xml?channel_id=`). Shorts, and entries
 /// with invalid IDs or missing fields, are dropped.
 public enum RSSParser {
-    public enum Error: Swift.Error { case malformed }
+    public enum Error: LocalizedError {
+        case malformed
+
+        public var errorDescription: String? { "YouTube returned an unreadable channel feed." }
+    }
 
     public static func parse(_ data: Data, expectedChannelId: String? = nil) throws -> [FeedVideo] {
         let collector = EntryCollector(expectedChannelId: expectedChannelId)
@@ -72,8 +76,10 @@ private final class EntryCollector: NSObject, XMLParserDelegate {
 
     func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName: String?) {
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if elementName == "yt:channelId", let expectedChannelId, value != expectedChannelId {
-            mismatchedChannel = true
+        if elementName == "yt:channelId", let expectedChannelId {
+            // YouTube can omit "UC" in the feed header. Entries must still carry the full ID.
+            let matchesBareHeader = !inEntry && "UC" + value == expectedChannelId
+            if value != expectedChannelId && !matchesBareHeader { mismatchedChannel = true }
         }
         guard inEntry else { return }
         switch elementName {
