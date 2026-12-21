@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kirakirag
+Date: Mon, 21 Dec 2026 17:26:22 +0000
+Subject: [PATCH] ao_coreaudio: reload if the default device changed during
+ init
+
+init() selected the default output device in reinit_device(), but only
+registered the device listener after the audio unit was set up. A
+default device change in between sent no notification, so the AO kept
+playing to the previous device until the next reinit.
+
+On macOS this happens with AirPods automatic switching: starting
+playback moves the AirPods from another device to the Mac, and the
+default output changes right as the AO opens. Playback then went to the
+built-in speakers while the AirPods stayed silent. Switching the default
+output about 50 ms after loadfile reproduced it.
+
+After registering the listener, check whether the selected device is
+still the default and request a reload if it isn't.
+---
+ audio/out/ao_coreaudio.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/audio/out/ao_coreaudio.c b/audio/out/ao_coreaudio.c
+index 6247bbfa60..a76136f75e 100644
+--- a/audio/out/ao_coreaudio.c
++++ b/audio/out/ao_coreaudio.c
+@@ -183,6 +183,17 @@ static int init(struct ao *ao)
+     if (!register_hotplug_cb(ao))
+         goto coreaudio_error;
+ 
++    // The default device can change between reinit_device() and registering
++    // the listener above. No notification is sent for that change, so check
++    // whether the device is still the default and reload if it isn't.
++    if (!ao->device || !ao->device[0]) {
++        AudioDeviceID device;
++        if (ca_select_device(ao, NULL, &device) == noErr && device != p->device) {
++            MP_VERBOSE(ao, "default device changed during init, reloading\n");
++            ao_request_reload(ao);
++        }
++    }
++
+     reinit_latency(ao);
+     ao->device_buffer = av_rescale(p->hw_latency_ns, ao->samplerate, 1000000000) * 2;
+ 
+-- 
+2.54.0 (Apple Git-157)
+
