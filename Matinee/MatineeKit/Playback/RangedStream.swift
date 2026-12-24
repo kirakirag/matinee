@@ -12,6 +12,7 @@ import Foundation
 public final class RangedStream: @unchecked Sendable {
     /// Returns the response once its headers arrive, then the body in pieces as they arrive.
     public typealias Fetch = @Sendable (URLRequest) async throws -> (HTTPURLResponse, AsyncThrowingStream<Data, any Error>)
+    public typealias Source = (url: URL, headers: [String: String])
 
     public struct BadStatus: LocalizedError {
         public let code: Int
@@ -47,15 +48,15 @@ public final class RangedStream: @unchecked Sendable {
         init(start: Int64, end: Int64) { self.next = start; self.end = end }
     }
 
-    private let url: URL
-    private let headers: [String: String]
     private let chunkSize: Int64
     private let firstChunkSize: Int64
     private let maxAhead: Int64
     private let fetch: Fetch
-    private let onFailure: @Sendable (String) -> Void
+    private let renew: @Sendable (URL) async -> Source?
+    private let onFailure: @Sendable (String?) -> Void
     /// Guards everything below.
     private let condition = NSCondition()
+    private var source: Source
     private var total: Int64?
     private var position: Int64 = 0
     /// Contiguous, from the reader's chunk on; the last one grows while its bytes arrive.
@@ -66,18 +67,20 @@ public final class RangedStream: @unchecked Sendable {
     private var failure: (any Error)?
     /// Whether a read was waiting on the fetch when it failed, so its retries already ran while the reader waited.
     private var failureWaited = false
+    private var reportedFailure = false
     private var readerWaiting = false
     private var cancelled = false
 
-    /// `onFailure` gets a description of a failed fetch, e.g. "HTTP error 403".
+    /// `renew` gets a URL that answered 403 (they expire after about 6 hours) and returns a fresh one for the same file.
+    /// `onFailure` gets a description of a failed fetch, e.g. "HTTP error 403", and nil once reading works again.
     public init(url: URL, headers: [String: String], chunkSize: Int64 = 10 << 20, firstChunkSize: Int64 = 1 << 20, maxAhead: Int64 = 256 << 20, fetch: @escaping Fetch = RangedStream.urlSession,
-                onFailure: @escaping @Sendable (String) -> Void = { _ in }) {
-        self.url = url
-        self.headers = headers
+                renew: @escaping @Sendable (URL) async -> Source? = { _ in nil }, onFailure: @escaping @Sendable (String?) -> Void = { _ in }) {
+        source = (url, headers)
         self.chunkSize = chunkSize
         self.firstChunkSize = min(firstChunkSize, chunkSize)
         self.maxAhead = maxAhead
         self.fetch = fetch
+        self.renew = renew
         self.onFailure = onFailure
         total = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "clen" }?.value.flatMap { Int64($0) }
     }
@@ -165,6 +168,10 @@ public final class RangedStream: @unchecked Sendable {
                 let offset = Int(position - c.start)
                 c.data.withUnsafeBytes { buffer.copyMemory(from: $0.baseAddress! + offset, byteCount: n) }
                 position += Int64(n)
+                if reportedFailure {
+                    reportedFailure = false
+                    onFailure(nil)
+                }
                 chunks.removeAll { $0.end < position }
                 if let next = paused, (chunks.last?.end ?? position) - position < maxAhead {
                     paused = nil
@@ -175,6 +182,7 @@ public final class RangedStream: @unchecked Sendable {
             if let error = failure {
                 failure = nil
                 if failureWaited {
+                    reportedFailure = true
                     onFailure(error.localizedDescription)
                     return -1
                 }
@@ -231,15 +239,22 @@ public final class RangedStream: @unchecked Sendable {
         let fetch = fetch
         let sizeKnown = total != nil   // then start < total, so an empty body is wrong, not the end
         p.task = Task {
+            var renewed = false
             for attempt in 0... {
                 do {
-                    let from = self.condition.withLock { p.next }
-                    let (response, body) = try await fetch(self.request(from: from, to: p.end))
+                    let (from, source) = self.condition.withLock { (p.next, self.source) }
+                    let (response, body) = try await fetch(Self.rangeRequest(source.url, headers: source.headers, from: from, to: p.end))
                     try self.began(p, response)
                     for try await data in body { try self.received(p, data) }
                     if sizeKnown, self.condition.withLock({ p.next == from }) { throw EmptyChunk() }
                     return self.finished(p, nil)
                 } catch {
+                    if !renewed, (error as? BadStatus)?.code == 403,
+                       let fresh = await self.renew(self.condition.withLock { self.source.url }) {
+                        renewed = true
+                        self.condition.withLock { self.source = fresh }
+                        continue
+                    }
                     guard attempt < Self.retryDelays.count, Self.isTransient(error), !Task.isCancelled else {
                         return self.finished(p, error)
                     }
@@ -247,10 +262,6 @@ public final class RangedStream: @unchecked Sendable {
                 }
             }
         }
-    }
-
-    private func request(from start: Int64, to end: Int64) -> URLRequest {
-        Self.rangeRequest(url, headers: headers, from: start, to: end)
     }
 
     /// YouTube's `range=` request for bytes `start...end` (also used by StreamWarmer, so its requests match).

@@ -245,7 +245,6 @@ final class ForYouModel {
                 guard !(self.isPlaying?() ?? false) else { return }
 
                 // 2. e5-small over history, candidates, and dismissals; released right after.
-                LocalModels.configureMemoryLimit()
                 let titles = Dictionary((profile.titles + candidates + dismissals.map { ($0.videoId, $0.title) }).map { ($0.0, $0.1) }) { a, _ in a }
                 let embedder = E5Embedder(directory: e5Dir, batchSize: 16)
                 let vectors = try await rankingText.e5Vectors(titles: titles, descriptions: descriptions, embedder: embedder)

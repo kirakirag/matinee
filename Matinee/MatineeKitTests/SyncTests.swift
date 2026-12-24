@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Network
 import Synchronization
@@ -245,13 +246,15 @@ import Testing
         #expect(peersB.loadPeers().isEmpty)
         #expect(peersA.loadPeers().isEmpty)
 
-        // Right code pairs both sides over TLS-PSK and issues a permanent 256-bit key.
+        // Right code pairs both sides over TLS-PSK, and both derive the same permanent 256-bit key.
         let pairedOnB = try await engineB.pair(host: "127.0.0.1", pairingPort: pairPort, code: code)
         #expect(pairedOnB.id == "dev-a")
         #expect(pairedOnB.key.count == 32)
         let syncPortA = try await waitFor { engineA.currentListeningPort() }
         #expect(pairedOnB.lastPort == syncPortA)
-        #expect(try await waitFor { peersA.loadPeers().first }.id == "dev-b")
+        let pairedOnA = try await waitFor { peersA.loadPeers().first }
+        #expect(pairedOnA.id == "dev-b")
+        #expect(pairedOnA.key == pairedOnB.key)
 
         // First sync merges both ways.
         let first = try await engineB.sync(with: "dev-a", host: "127.0.0.1", port: syncPortA)
@@ -279,6 +282,35 @@ import Testing
         await #expect(throws: (any Error).self) {
             _ = try await engineB.sync(with: "dev-a", host: "127.0.0.1", port: syncPortA)
         }
+    }
+
+    @Test func pairsWithTheQRCodesSecret() async throws {
+        let peersA = MemoryPeerStore(id: "dev-a", name: "Mac Test"), peersB = MemoryPeerStore(id: "dev-b", name: "iPhone Test")
+        let engineA = SyncEngine(store: try Store.inMemory(), peerStore: peersA, enableBonjour: false,
+                                 preferredPort: nil, preferredPairingPort: nil)
+        let engineB = SyncEngine(store: try Store.inMemory(), peerStore: peersB, enableBonjour: false,
+                                 preferredPort: nil, preferredPairingPort: nil)
+        engineA.start()
+        defer { engineA.stop() }
+        _ = engineA.beginPairing()
+        let port = try await waitFor { engineA.currentPairingPort() }
+        await #expect(throws: (any Error).self) {
+            _ = try await engineB.pair(host: "127.0.0.1", pairingPort: port, secret: SyncCrypto.generatePairingSecret())
+        }
+        let secret = try #require(engineA.currentState().pairingSecret)
+        let pairedOnB = try await engineB.pair(host: "127.0.0.1", pairingPort: port, secret: secret)
+        #expect(try await waitFor { peersA.loadPeers().first }.key == pairedOnB.key)
+        #expect(engineA.currentState().pairingSecret == nil)
+    }
+
+    @Test func sharedKeyNeedsAPrivateKey() throws {
+        let a = Curve25519.KeyAgreement.PrivateKey(), b = Curve25519.KeyAgreement.PrivateKey()
+        let key = try #require(SyncCrypto.sharedKey(a, with: b.publicKey.rawRepresentation))
+        #expect(key.count == 32)
+        #expect(SyncCrypto.sharedKey(b, with: a.publicKey.rawRepresentation) == key)
+        #expect(SyncCrypto.sharedKey(.init(), with: a.publicKey.rawRepresentation) != key)
+        #expect(SyncCrypto.sharedKey(a, with: Data(count: 32)) == nil)   // an all-zero key would make the secret known
+        #expect(SyncCrypto.sharedKey(a, with: Data([1])) == nil)
     }
 
     @Test func validatesSizeAndContentsBeforeMerging() throws {

@@ -1,20 +1,21 @@
 import Darwin
 import Foundation
 
-/// What a pairing QR code carries: the 6-digit code, the pairing port, and every address the showing device can be
+/// What a pairing QR code carries: a one-time secret, the pairing port, and every address the showing device can be
 /// reached at (local network and Tailscale), so the scanning device connects without discovery or typing.
 public struct SyncInvite: Equatable, Sendable {
     public static let scheme = "matinee-pair"
 
-    public let code: String
+    /// Random, unlike the 6-digit code, so it can't be guessed.
+    public let secret: String
     /// The showing device's sync ID, so a device that's already paired with it can say so instead of pairing again.
     public let deviceId: String?
     public let name: String
     public let port: UInt16
     public let hosts: [String]
 
-    public init(code: String, deviceId: String? = nil, name: String, port: UInt16, hosts: [String]) {
-        self.code = code
+    public init(secret: String, deviceId: String? = nil, name: String, port: UInt16, hosts: [String]) {
+        self.secret = secret
         self.deviceId = deviceId
         self.name = name
         self.port = port
@@ -25,7 +26,7 @@ public struct SyncInvite: Equatable, Sendable {
         var parts = URLComponents()
         parts.scheme = Self.scheme
         parts.queryItems = [
-            URLQueryItem(name: "c", value: code),
+            URLQueryItem(name: "s", value: secret),
             URLQueryItem(name: "i", value: deviceId),
             URLQueryItem(name: "n", value: name),
             URLQueryItem(name: "p", value: String(port)),
@@ -40,11 +41,11 @@ public struct SyncInvite: Equatable, Sendable {
             return nil
         }
         func item(_ name: String) -> String? { parts.queryItems?.first { $0.name == name }?.value }
-        guard let rawCode = item("c"), case let code = SyncCrypto.normalizePairingCode(rawCode), code.count == 6,
+        guard let secret = item("s"), Data(base64Encoded: secret)?.count == 32,
               let port = item("p").flatMap(UInt16.init), port > 0,
               let hosts = item("h")?.split(separator: ",").map(String.init).filter({ !$0.isEmpty }), !hosts.isEmpty
         else { return nil }
-        self.init(code: code, deviceId: item("i").flatMap { $0.isEmpty ? nil : $0 }, name: item("n") ?? "Device",
+        self.init(secret: secret, deviceId: item("i").flatMap { $0.isEmpty ? nil : $0 }, name: item("n") ?? "Device",
                   port: port, hosts: hosts)
     }
 

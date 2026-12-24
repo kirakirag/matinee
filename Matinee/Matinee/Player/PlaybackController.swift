@@ -711,7 +711,12 @@ import os
             currentHeight = resolved.height > 0 ? resolved.height : nil
             phase = .loading
             loaded = true
-            player.load(streams, start: start)
+            player.load(streams, start: start) { [resolver, maxHeight, lang = audioTrack?.lang] in
+                await resolver.invalidate(item.videoId)
+                guard let fresh = try? await resolver.resolve(item.videoId, maxHeight: maxHeight) else { return nil }
+                try? await Task.sleep(for: .seconds(max(0, fresh.availableAt?.timeIntervalSinceNow ?? 0)))
+                return fresh.playing(fresh.audioTracks.first { $0.lang == lang })
+            }
         } catch is CancellationError {
         } catch {
             guard session.isCurrent(token) else { return }
@@ -1158,6 +1163,7 @@ import os
         case .advance: advance { $0.next() }   // start() saves the history
         case .failed(let message):
             saveHistory()
+            player.stop()
             loadFailed(message)
         }
     }

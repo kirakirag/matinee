@@ -49,7 +49,6 @@ final class ForYouModel {
     /// The judge's order of its top 40, put first; for the profile it was made for.
     @ObservationIgnored private var judgedOrder: [String] = []
     @ObservationIgnored private var refineTask: Task<Void, Never>?
-    @ObservationIgnored private var embedder: E5Embedder?
     /// Set by the app: a video is playing or loading, so background ranking waits (the GPU work could stutter it).
     @ObservationIgnored var isPlaying: (() -> Bool)?
     @ObservationIgnored private var awayTimer: Timer?
@@ -201,7 +200,6 @@ final class ForYouModel {
             stopRefining()
             e5Affinity = nil
             judgedOrder = []
-            embedder = nil
             rank()
         }
     }
@@ -225,8 +223,6 @@ final class ForYouModel {
         isRefining = true
         let key = profileKey
         let e5Dir = models.directory(LocalModels.e5), judgeDir = models.directory(LocalModels.judge)
-        if embedder == nil { embedder = E5Embedder(directory: e5Dir) }
-        let embedder = embedder!
         refineTask = Task {
             // One at a time: a cancelled run may still be loading the judge, and two 8 GB loads mustn't overlap.
             await previous?.value
@@ -241,7 +237,9 @@ final class ForYouModel {
                 log.info("refine: \(descriptions.count) descriptions known at \(elapsed(), privacy: .public)")
                 // 2. e5 over every candidate, the history and the dismissals.
                 let titles = Dictionary((profile.titles + candidates + dismissals.map { ($0.videoId, $0.title) }).map { ($0.0, $0.1) }) { a, _ in a }
+                let embedder = E5Embedder(directory: e5Dir)
                 let vectors = try await rankingText.e5Vectors(titles: titles, descriptions: descriptions, embedder: embedder)
+                await embedder.unload()   // it holds 2 GB
                 try Task.checkCancellation()
                 guard profileKey == key else { return }
                 let pick = { (ids: [String]) in ids.compactMap { id in vectors[id].map { (id: id, vector: $0) } } }

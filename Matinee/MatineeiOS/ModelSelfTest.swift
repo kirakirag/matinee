@@ -93,7 +93,6 @@ enum ModelSelfTest {
             )
             line["profile_matches"] = profile == ref.profile
 
-            LocalModels.configureMemoryLimit()
             Memory.peakMemory = 0
 
             // 1. e5-small timing + sanity check (ModelSelfTest.json's reference e5 vectors are 1024-dim from e5-large).

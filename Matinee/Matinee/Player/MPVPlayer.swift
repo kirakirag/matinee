@@ -23,7 +23,7 @@ final class MPVPlayer {
         "tls-verify": "yes", "tls-ca-file": "/etc/ssl/cert.pem",
     ]
 
-    private enum Observed: UInt64 { case timePos = 1, duration, pause, eofReached, volume, speed, pausedForCache, videoTrack }
+    private enum Observed: UInt64 { case timePos = 1, duration, pause, eofReached, volume, speed, pausedForCache, videoTrack, audioTrack, cachedUntil }
 
     private static let log = Logger(subsystem: "local.kirakirag.matinee", category: "mpv")
     /// Times a load's video is brought back after mpv drops it, before it is left as it is.
@@ -69,6 +69,11 @@ final class MPVPlayer {
     private var selectedTrack: Int64?
     private var recovering = false
     private var recoveriesLeft = 0
+    /// A YouTube load's audio is a separate file. When it can't be opened (e.g. a 403 from stale URLs) mpv plays the
+    /// video silently, so the first playback restart, by which mpv has selected the audio track, checks for one.
+    private var expectsAudio = false
+    private var audioChecked = false
+    private var audioTrack: Int64?
 
     var onTime: ((_ position: Double, _ duration: Double?) -> Void)?
     var onPause: ((Bool) -> Void)?
@@ -82,6 +87,8 @@ final class MPVPlayer {
     var streamFailure: String? { streams.failure }
     var onLoadError: ((String) -> Void)?
     private var duration: Double?
+    /// Where the video mpv has fetched ends.
+    private var cachedUntil = 0.0
 
     /// `streamFetch` is what the ranged streams fetch with (StreamWarmer's, so prefetched first bytes are used).
     init?(streamFetch: @escaping RangedStream.Fetch = RangedStream.urlSession) {
@@ -131,6 +138,8 @@ final class MPVPlayer {
         mpv_observe_property(handle, Observed.speed.rawValue, "speed", MPV_FORMAT_DOUBLE)
         mpv_observe_property(handle, Observed.pausedForCache.rawValue, "paused-for-cache", MPV_FORMAT_FLAG)
         mpv_observe_property(handle, Observed.videoTrack.rawValue, "current-tracks/video/id", MPV_FORMAT_INT64)
+        mpv_observe_property(handle, Observed.audioTrack.rawValue, "current-tracks/audio/id", MPV_FORMAT_INT64)
+        mpv_observe_property(handle, Observed.cachedUntil.rawValue, "demuxer-cache-time", MPV_FORMAT_DOUBLE)
         glView?.firstFrame = { [weak self] in self?.onFirstFrame?() }
         glView?.onFailure = { [weak self] message in
             self?.stop()
@@ -170,12 +179,14 @@ final class MPVPlayer {
 
     /// googlevideo media URLs go through the registry, which fetches them in ranged chunks with the resolved headers;
     /// anything else (HLS manifests) is opened by mpv itself with those headers.
-    func load(_ r: Resolved, start: Double) {
+    /// `renew` resolves the video again when its links expire.
+    func load(_ r: Resolved, start: Double, renew: @escaping StreamRegistry.Renew) {
         if let failure = glView?.failure { onLoadError?(failure); return }
         lastLog = ""
         seeks.reset()
         forgetFile()
-        let plan = MPVLoadPlan(r, start: start, streams: MPVLoadPlan.usesRangedStream(r) ? streams.register(r) : nil)
+        expectsAudio = r.audioURL != nil
+        let plan = MPVLoadPlan(r, start: start, streams: MPVLoadPlan.usesRangedStream(r) ? streams.register(r, renew: renew) : nil)
         command(["change-list", "http-header-fields", "clr", ""])
         for field in plan.headerFields { command(["change-list", "http-header-fields", "append", field]) }
         if let ua = plan.userAgent { setProperty("user-agent", ua) }
@@ -241,6 +252,9 @@ final class MPVPlayer {
         shownTrack = nil
         selectedTrack = nil
         recovering = false
+        expectsAudio = false
+        audioChecked = false
+        audioTrack = nil
     }
 
     /// Selects the dropped track again a second later, which makes mpv create a new video output and carry on from
@@ -360,6 +374,17 @@ final class MPVPlayer {
                 waitingForFirstFrame = glView == nil
                 onFileLoaded?()
             case MPV_EVENT_PLAYBACK_RESTART:
+                if fileLoaded, !audioChecked {
+                    audioChecked = true
+                    if expectsAudio, audioTrack == nil {
+                        // The stream failure carries the HTTP status, so a 403 gets the controller's fresh resolve.
+                        let message = streams.failure ?? "The audio stream could not be opened"
+                        Self.log.error("audio missing: \(message, privacy: .public)")
+                        stop()
+                        onLoadError?(message)
+                        break
+                    }
+                }
                 if waitingForFirstFrame {
                     waitingForFirstFrame = false
                     onFirstFrame?()
@@ -406,6 +431,8 @@ final class MPVPlayer {
             guard let position = value?.assumingMemoryBound(to: Double.self).pointee else { return }
             self.position = position
             guard !seeks.isSeeking else { return }
+            // To mpv a failed fetch is the end of the video: the picture would freeze while the sound goes on.
+            if fileLoaded, streams.failure != nil, position > cachedUntil { onEndOfFile?() }
             let now = ContinuousClock.now
             guard now - lastTimeReport >= .milliseconds(250) else { return }
             lastTimeReport = now
@@ -431,6 +458,10 @@ final class MPVPlayer {
             } else if !recovering, let shownTrack {
                 recoverVideo(shownTrack)
             }
+        case .cachedUntil:
+            cachedUntil = value?.assumingMemoryBound(to: Double.self).pointee ?? 0
+        case .audioTrack:
+            audioTrack = value?.assumingMemoryBound(to: Int64.self).pointee
         }
     }
 }

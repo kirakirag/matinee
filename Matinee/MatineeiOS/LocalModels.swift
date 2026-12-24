@@ -110,13 +110,6 @@ final class LocalModels {
         )
     }
 
-    /// Limits MLX's Metal buffer cache on iOS before a run so memory stays bounded.
-    static func configureMemoryLimit() {
-        #if !targetEnvironment(simulator)
-        Memory.cacheLimit = 128 << 20
-        #endif
-    }
-
     static func clearGPUCache() {
         #if !targetEnvironment(simulator)
         Memory.clearCache()

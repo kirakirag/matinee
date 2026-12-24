@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Network
 import Security
@@ -34,6 +35,8 @@ public struct SyncEngineState: Sendable, Equatable {
     public var lastError: String?
     /// The port the pairing listener actually got (for the pairing QR code), while a code is shown.
     public var pairingPort: UInt16?
+    /// What the pairing QR code carries instead of `pairingCode`.
+    public var pairingSecret: String?
 
     public init(
         deviceId: String,
@@ -46,7 +49,8 @@ public struct SyncEngineState: Sendable, Equatable {
         lastSyncedAt: Date? = nil,
         lastStatus: String? = nil,
         lastError: String? = nil,
-        pairingPort: UInt16? = nil
+        pairingPort: UInt16? = nil,
+        pairingSecret: String? = nil
     ) {
         self.deviceId = deviceId
         self.deviceName = deviceName
@@ -59,6 +63,7 @@ public struct SyncEngineState: Sendable, Equatable {
         self.lastStatus = lastStatus
         self.lastError = lastError
         self.pairingPort = pairingPort
+        self.pairingSecret = pairingSecret
     }
 }
 
@@ -67,8 +72,10 @@ public struct SyncEngineState: Sendable, Equatable {
 /// Security model:
 /// - Paired sync uses a listener carrying only paired devices' 256-bit pre-shared keys (TLS 1.2 PSK).
 /// - When pairing mode is open (a 6-digit code shown on screen, 2-minute timeout, max 5 failed attempts), a separate
-///   short-lived TLS-PSK listener accepts pairing handshakes authenticated with HKDF-SHA256(code). It never accepts
-///   sync messages and never exposes user data; on success it issues a random 256-bit permanent key and closes.
+///   short-lived TLS-PSK listener accepts pairing handshakes authenticated with the code or with the QR code's random
+///   secret. It never accepts sync messages and never exposes user data. The devices exchange public keys, each derives
+///   the permanent key itself, and it closes: a recording of the pairing is no use, even to someone who finds the code.
+///   Someone intercepting the connection as the code is typed could still guess it; a scanned QR code rules that out.
 public final class SyncEngine: @unchecked Sendable {
     public static let bonjourType = "_matinee._tcp"
     public static let pairingBonjourType = "_matinee-pair._tcp"
@@ -93,9 +100,10 @@ public final class SyncEngine: @unchecked Sendable {
     private var browser: NWBrowser?
     private var pairingTimer: DispatchWorkItem?
     private var pairingCode: String?
+    private var pairingSecret: String?
     private var pairingFailures = 0
     private var pairingPort: UInt16?
-    private var pendingPair: (device: SyncDevice, connection: NWConnection)?
+    private var pendingPair: (device: SyncDevice, publicKey: Data, connection: NWConnection)?
     private var discovered: [String: DiscoveredSyncPeer] = [:]
     private var peers: [SyncDevice] = []
     private var lastSyncedAt: Date?
@@ -183,6 +191,7 @@ public final class SyncEngine: @unchecked Sendable {
             }
             let code = SyncCrypto.generatePairingCode()
             pairingCode = code
+            pairingSecret = SyncCrypto.generatePairingSecret()
             pairingFailures = 0
             restartPairingListener(code: code)
             if syncListener != nil { updateTXTRecord() }
@@ -214,40 +223,47 @@ public final class SyncEngine: @unchecked Sendable {
     /// Pairs with a discovered Bonjour peer using the 6-digit code shown on that peer.
     public func pair(with peer: DiscoveredSyncPeer, code: String) async throws -> SyncDevice {
         let pairingEndpoint = NWEndpoint.service(name: peer.id, type: Self.pairingBonjourType, domain: "local.", interface: nil)
-        return try await pair(endpoint: pairingEndpoint, code: code, rememberHost: nil, rememberPort: nil)
+        return try await pair(endpoint: pairingEndpoint, secret: Self.validated(code), rememberHost: nil)
     }
 
     /// Pairs with a peer by direct host/IP and pairing port (e.g. over Tailscale where Bonjour doesn't cross).
     public func pair(host: String, pairingPort: UInt16 = defaultPairingPort, code: String) async throws -> SyncDevice {
+        try await pair(host: host, pairingPort: pairingPort, secret: Self.validated(code))
+    }
+
+    /// Pairs with the peer showing a QR code, using the secret in it.
+    public func pair(host: String, pairingPort: UInt16, secret: String) async throws -> SyncDevice {
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, pairingPort != 0, let nwPort = NWEndpoint.Port(rawValue: pairingPort) else {
             throw SyncTransportError.invalidAddress
         }
         let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(trimmed), port: nwPort)
-        return try await pair(endpoint: endpoint, code: code, rememberHost: trimmed, rememberPort: nil)
+        return try await pair(endpoint: endpoint, secret: secret, rememberHost: trimmed)
     }
 
-    /// Pairs directly against a known endpoint (used by direct host/port, Bonjour, and loopback tests).
-    public func pair(endpoint: NWEndpoint, code: String,
-                     rememberHost: String? = nil, rememberPort: UInt16? = nil) async throws -> SyncDevice {
+    private static func validated(_ code: String) throws -> String {
         let digits = SyncCrypto.normalizePairingCode(code)
         guard digits.count == 6 else { throw SyncTransportError.invalidCode }
+        return digits
+    }
 
-        let psk = SyncCrypto.derivePairingKey(code: digits)
-        let pskIdentity = SyncCrypto.pairIdentity
-        let params = Self.makeTLSParameters(psks: [(pskIdentity, psk)], clientIdentity: pskIdentity)
-        let request = SyncMessage.pairRequest(deviceId: identity.id, deviceName: identity.name)
+    private func pair(endpoint: NWEndpoint, secret: String, rememberHost: String?) async throws -> SyncDevice {
+        let psk = SyncCrypto.pairingPSK(secret: secret)
+        let params = Self.makeTLSParameters(psks: [psk], clientIdentity: psk.identity)
+        let own = Curve25519.KeyAgreement.PrivateKey()
+        let request = SyncMessage.pairRequest(deviceId: identity.id, deviceName: identity.name,
+                                              publicKey: own.publicKey.rawRepresentation)
         let reply = try await Self.exchange(endpoint: endpoint, parameters: params, send: request)
         try Task.checkCancellation()
 
-        guard case .pairAccepted(let remoteId, let remoteName, let keyBase64, let remoteSyncPort) = reply,
-              let key = Data(base64Encoded: keyBase64), key.count == 32 else {
+        guard case .pairAccepted(let remoteId, let remoteName, let publicKey, let remoteSyncPort) = reply,
+              let key = SyncCrypto.sharedKey(own, with: publicKey) else {
             if case .error(let msg) = reply { throw SyncTransportError.remoteError(msg) }
             throw SyncTransportError.pairingFailed
         }
 
         let device = SyncDevice(id: remoteId, name: remoteName, key: key,
-                                lastHost: rememberHost, lastPort: rememberPort ?? remoteSyncPort, lastSyncedAt: nil)
+                                lastHost: rememberHost, lastPort: remoteSyncPort, lastSyncedAt: nil)
         await withCheckedContinuation { cont in
             queue.async { [weak self] in
                 guard let self else { return cont.resume() }
@@ -409,7 +425,7 @@ public final class SyncEngine: @unchecked Sendable {
                     self.lastStatus = "Paired with \(pending.device.name)."
                     Self.sendAndClose(
                         .pairAccepted(deviceId: self.identity.id, deviceName: self.identity.name,
-                                      keyBase64: pending.device.key.base64EncodedString(), syncPort: port),
+                                      publicKey: pending.publicKey, syncPort: port),
                         on: pending.connection
                     )
                 }
@@ -443,9 +459,8 @@ public final class SyncEngine: @unchecked Sendable {
         pairingListener?.cancel()
         pairingListener = nil
         pairingPort = nil
-        let psk = SyncCrypto.derivePairingKey(code: code)
-        let pskId = SyncCrypto.pairIdentity
-        let params = Self.makeTLSParameters(psks: [(pskId, psk)], clientIdentity: nil)
+        let psks = [code, pairingSecret].compactMap { $0 }.map(SyncCrypto.pairingPSK)
+        let params = Self.makeTLSParameters(psks: psks, clientIdentity: nil)
         let listener: NWListener
         do {
             if onPreferredPort, let port = preferredPairingPort, let nwPort = NWEndpoint.Port(rawValue: port) {
@@ -498,6 +513,7 @@ public final class SyncEngine: @unchecked Sendable {
         pairingTimer?.cancel()
         pairingTimer = nil
         pairingCode = nil
+        pairingSecret = nil
         pairingFailures = 0
         pairingPort = nil
         pairingListener?.cancel()
@@ -634,14 +650,16 @@ public final class SyncEngine: @unchecked Sendable {
             case .ready:
                 Self.receiveFrame(on: connection) { [weak self] result in
                     guard let self, self.pairingListener === listener else { return connection.cancel() }
-                    guard case .success(.pairRequest(let remoteId, let remoteName)) = result else {
+                    let own = Curve25519.KeyAgreement.PrivateKey()
+                    guard case .success(.pairRequest(let remoteId, let remoteName, let publicKey)) = result,
+                          let key = SyncCrypto.sharedKey(own, with: publicKey) else {
                         Self.sendAndClose(.error(message: "Pairing request rejected."), on: connection)
                         return
                     }
                     // The sync listener may have to fall back to an ephemeral port. Only its ready
                     // event can tell the other device which port to remember for direct sync.
-                    let device = SyncDevice(id: remoteId, name: remoteName, key: SyncCrypto.generateSharedKey())
-                    self.pendingPair = (device, connection)
+                    let device = SyncDevice(id: remoteId, name: remoteName, key: key)
+                    self.pendingPair = (device, own.publicKey.rawRepresentation, connection)
                     self.stopPairingInternal()
                     self.restartSyncListener()
                     self.emitState()
@@ -693,7 +711,8 @@ public final class SyncEngine: @unchecked Sendable {
             lastSyncedAt: lastSyncedAt,
             lastStatus: lastStatus,
             lastError: lastError,
-            pairingPort: pairingPort
+            pairingPort: pairingPort,
+            pairingSecret: pairingSecret
         )
     }
 

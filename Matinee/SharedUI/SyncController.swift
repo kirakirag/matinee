@@ -64,9 +64,9 @@ final class SyncController {
 
     /// This device's pairing QR code contents, while a code is shown.
     var invite: SyncInvite? {
-        guard let code = state.pairingCode, let port = state.pairingPort else { return nil }
+        guard let secret = state.pairingSecret, let port = state.pairingPort else { return nil }
         let hosts = SyncInvite.reachableAddresses()
-        return hosts.isEmpty ? nil : SyncInvite(code: code, deviceId: state.deviceId, name: state.deviceName, port: port,
+        return hosts.isEmpty ? nil : SyncInvite(secret: secret, deviceId: state.deviceId, name: state.deviceName, port: port,
                                                 hosts: hosts)
     }
 
@@ -87,7 +87,7 @@ final class SyncController {
         let paired: (SyncDevice, String)? = await withTaskGroup(of: (SyncDevice, String)?.self) { group in
             for host in invite.hosts {
                 group.addTask {
-                    guard let device = try? await engine.pair(host: host, pairingPort: invite.port, code: invite.code)
+                    guard let device = try? await engine.pair(host: host, pairingPort: invite.port, secret: invite.secret)
                     else { return nil }
                     return (device, host)
                 }

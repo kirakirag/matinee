@@ -336,8 +336,8 @@ public struct SyncChangeSummary: Sendable, Equatable {
 
 /// Length-prefixed JSON messages sent over an authenticated TLS-PSK connection.
 public enum SyncMessage: Codable, Sendable, Equatable {
-    case pairRequest(deviceId: String, deviceName: String)
-    case pairAccepted(deviceId: String, deviceName: String, keyBase64: String, syncPort: UInt16?)
+    case pairRequest(deviceId: String, deviceName: String, publicKey: Data)
+    case pairAccepted(deviceId: String, deviceName: String, publicKey: Data, syncPort: UInt16?)
     case sync(deviceId: String, deviceName: String, snapshot: SyncSnapshot)
     case syncResult(deviceId: String, deviceName: String, snapshot: SyncSnapshot)
     case error(message: String)

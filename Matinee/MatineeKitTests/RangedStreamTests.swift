@@ -76,9 +76,10 @@ private final class FakeServer: @unchecked Sendable {
     }
 }
 
-private func stream(_ server: FakeServer, clen: Int?, chunk: Int64 = 10, firstChunk: Int64 = 10, maxAhead: Int64 = 1 << 30, headers: [String: String] = [:]) -> RangedStream {
+private func stream(_ server: FakeServer, clen: Int?, chunk: Int64 = 10, firstChunk: Int64 = 10, maxAhead: Int64 = 1 << 30, headers: [String: String] = [:],
+                    renew: @escaping @Sendable (URL) async -> RangedStream.Source? = { _ in nil }) -> RangedStream {
     let url = URL(string: "https://example.com/videoplayback?id=1" + (clen.map { "&clen=\($0)" } ?? ""))!
-    return RangedStream(url: url, headers: headers, chunkSize: chunk, firstChunkSize: firstChunk, maxAhead: maxAhead, fetch: { try await server.fetch($0) })
+    return RangedStream(url: url, headers: headers, chunkSize: chunk, firstChunkSize: firstChunk, maxAhead: maxAhead, fetch: { try await server.fetch($0) }, renew: renew)
 }
 
 /// Runs a blocking call off the cooperative pool, as mpv's own threads would.
@@ -240,6 +241,24 @@ struct RangedStreamTests {
         server.errors = [RangedStream.BadStatus(code: 403)]
         #expect(await read(stream(server, clen: 25), 5) == nil)
         #expect(server.requests.count == 1)
+    }
+
+    @Test func expiredLinkIsRenewedMidFile() async {
+        let server = FakeServer(size: 25)
+        let s = stream(server, clen: 25, maxAhead: 5, renew: { ($0.appending(queryItems: [URLQueryItem(name: "fresh", value: "1")]), ["A": "b"]) })
+        #expect(await read(s, 3) == Array(server.bytes[..<3]))
+        server.errors = [RangedStream.BadStatus(code: 403)]
+        #expect(await read(s, 22) == Array(server.bytes[3...]))
+        #expect(server.ranges == ["0-9", "10-19", "10-19", "20-24"])
+        #expect(server.requests.map { $0.url!.query!.contains("fresh=1") } == [false, false, true, true])
+        #expect(server.requests.last?.value(forHTTPHeaderField: "A") == "b")
+    }
+
+    @Test func renewedLinkThatIsRefusedTooFailsRead() async {
+        let server = FakeServer(size: 25)
+        server.errors = [RangedStream.BadStatus(code: 403), RangedStream.BadStatus(code: 403)]
+        #expect(await read(stream(server, clen: 25, renew: { ($0, [:]) }), 5) == nil)
+        #expect(server.ranges == ["0-9", "0-9"])
     }
 
     @Test func cancelDuringBackoffReturnsPromptly() async throws {

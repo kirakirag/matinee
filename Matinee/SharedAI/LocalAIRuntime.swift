@@ -49,6 +49,7 @@ actor E5Embedder {
         self.directory = directory
         self.batchSize = max(1, batchSize)
         self.padTokenId = ModelConfig.padTokenId(in: directory, fallback: 1)
+        LocalAIMemory.limitCache()
     }
 
     func unload() {
@@ -106,7 +107,10 @@ actor E5Embedder {
 actor JevJudge {
     private let directory: URL
 
-    init(directory: URL) { self.directory = directory }
+    init(directory: URL) {
+        self.directory = directory
+        LocalAIMemory.limitCache()
+    }
 
     func logits(profile: String, candidates: [(id: String, title: String, channel: String, seconds: Int?)])
         async throws -> [String: Double] {
@@ -114,9 +118,8 @@ actor JevJudge {
         throw LocalAIRuntimeError.simulatorUnsupported
         #else
         guard !candidates.isEmpty else { return [:] }
-        let out = try await judge(profile: profile, candidates: candidates)
-        Memory.clearCache()
-        return out
+        defer { Memory.clearCache() }   // also when cancelled
+        return try await judge(profile: profile, candidates: candidates)
         #endif
     }
 
@@ -161,6 +164,15 @@ actor JevJudge {
         MLXArray(tokens.map(Int32.init), [1, tokens.count])
     }
     #endif
+}
+
+nonisolated enum LocalAIMemory {
+    /// MLX keeps freed buffers for reuse, by default without a useful limit: gigabytes after a run.
+    static func limitCache() {
+        #if !targetEnvironment(simulator)
+        Memory.cacheLimit = 128 << 20
+        #endif
+    }
 }
 
 nonisolated enum LocalAIRuntimeError: LocalizedError {

@@ -1,5 +1,6 @@
 import AppKit
 import MatineeKit
+import MLX
 import MLXLMCommon
 
 /// `-modelselftest YES`: downloads the local models if needed, then checks them against the Python reference in
@@ -72,6 +73,9 @@ enum ModelSelfTest {
                 zip(vectors["\(i)"] ?? [], t.vector).reduce(0) { $0 + Double($1.0) * Double($1.1) }
             }
             line["e5_dimension"] = vectors["0"]?.count ?? 0
+            line["e5_peak_mb"] = Memory.peakMemory >> 20
+            await embedder.unload()
+            line["e5_held_mb"] = (Memory.activeMemory + Memory.cacheMemory) >> 20
 
             // `-modelselftestJudge 4bit` checks the iPhone's 4-bit conversion of the judge against the same reference.
             var judgeDirectory = models.directory(LocalModels.judge)
@@ -105,6 +109,8 @@ enum ModelSelfTest {
             start = ContinuousClock.now
             _ = try await judge.logits(profile: profile, candidates: ref.candidates.map { ($0.id, $0.title, $0.channel, $0.seconds) })
             line["judge_seconds_warm"] = (ContinuousClock.now - start) / .seconds(1)
+            line["judge_peak_mb"] = Memory.peakMemory >> 20
+            line["judge_held_mb"] = (Memory.activeMemory + Memory.cacheMemory) >> 20
         } catch {
             line["error"] = "\(error)"
         }

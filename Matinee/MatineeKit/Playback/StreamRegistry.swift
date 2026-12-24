@@ -4,12 +4,15 @@ import Foundation
 /// Holds only the latest load, so registering a new one forgets the previous one. Thread-safe.
 public final class StreamRegistry: @unchecked Sendable {
     public static let scheme = "matinee-yt"
+    /// Resolves the current load again.
+    public typealias Renew = @Sendable () async -> Resolved?
 
     private let lock = NSLock()
     /// Guarded by `lock`.
     private var token = ""
     private var resolved: Resolved?
     private var lastFailure: String?
+    private var renew: Renew = { nil }
     /// Every stream opened, kept until the registry goes: mpv can call a stream's cancel callback right after closing
     /// it, so mpv's own reference can't be the last. A closed stream is cancelled and holds no data.
     private var opened: [RangedStream] = []
@@ -21,12 +24,13 @@ public final class StreamRegistry: @unchecked Sendable {
     public init(fetch: @escaping RangedStream.Fetch) { self.fetch = fetch }
 
     /// Replaces the previous load; returns the URLs to give mpv instead of the YouTube ones.
-    public func register(_ r: Resolved) -> (video: String, audio: String?) {
+    public func register(_ r: Resolved, renew: @escaping Renew = { nil }) -> (video: String, audio: String?) {
         let t = UUID().uuidString
         lock.withLock {
             token = t
             resolved = r
             lastFailure = nil
+            self.renew = renew
         }
         return ("\(Self.scheme)://v/\(t)", r.audioURL.map { _ in "\(Self.scheme)://a/\(t)" })
     }
@@ -53,14 +57,33 @@ public final class StreamRegistry: @unchecked Sendable {
             // A stream of an earlier load can still fail after the next load registered (mpv closes it later).
             let load = token
             guard let url else { return nil }
-            let stream = RangedStream(url: url, headers: resolved.headers, fetch: fetch, onFailure: { [weak self] in self?.failed($0, load: load) })
+            let stream = RangedStream(url: url, headers: resolved.headers, fetch: fetch,
+                                      renew: { [weak self] in await self?.renewed($0, load: load) },
+                                      onFailure: { [weak self] in self?.failed($0, load: load) })
             opened.append(stream)
             return stream
         }
     }
 
+    /// A fresh link to the file behind `url`. Video and audio expire together, so the second one asking gets the first's.
+    private func renewed(_ url: URL, load: String) async -> RangedStream.Source? {
+        guard var fresh = lock.withLock({ token == load ? resolved : nil }) else { return nil }
+        if url == fresh.videoURL || url == fresh.audioURL {
+            guard let r = await lock.withLock({ renew })() else { return nil }
+            fresh = r
+            lock.withLock { if token == load { resolved = r } }
+        }
+        return [fresh.videoURL, fresh.audioURL].compactMap { $0 }.first { Self.fileID($0) == Self.fileID(url) }.map { ($0, fresh.headers) }
+    }
+
+    /// Format, size and modification time: the same in every link to the same file.
+    private static func fileID(_ url: URL) -> [String?] {
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+        return ["itag", "clen", "lmt"].map { name in query?.first { $0.name == name }?.value }
+    }
+
     /// The last fetch failure of the current load (e.g. "HTTP error 403"), which mpv's own error does not carry.
     public var failure: String? { lock.withLock { lastFailure } }
 
-    private func failed(_ message: String, load: String) { lock.withLock { if token == load { lastFailure = message } } }
+    private func failed(_ message: String?, load: String) { lock.withLock { if token == load { lastFailure = message } } }
 }

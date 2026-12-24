@@ -1,0 +1,21 @@
+From: Matinee contributors
+Subject: [PATCH] mac/vulkan: free the Metal layer when the video output closes
+
+context_mac.m never releases its MacCommon, which kept the view and the Metal layer with the last frames alive: at 4K,
+more than 100 MB for every video closed. MacCommon itself still leaks, but it is small, and other objects refer to it.
+
+---
+diff --git a/video/out/mac_common.swift b/video/out/mac_common.swift
+index cca03e2..1507bb0 100644
+--- a/video/out/mac_common.swift
++++ b/video/out/mac_common.swift
+@@ -131,6 +131,9 @@ class MacCommon: Common {
+             window?.close()
+ 
+             uninitCommon()
++
++            view = nil
++            layer = nil
+         }
+     }
+ 

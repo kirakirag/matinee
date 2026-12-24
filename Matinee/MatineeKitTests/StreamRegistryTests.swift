@@ -1,9 +1,10 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import MatineeKit
 
-private func resolved(audio: String?) -> Resolved {
-    var json: [String: Any] = ["video_url": "https://example.com/v?clen=5", "height": 1080, "expire": 100_000, "headers": [:] as [String: String]]
+private func resolved(video: String = "https://example.com/v?clen=5", audio: String?) -> Resolved {
+    var json: [String: Any] = ["video_url": video, "height": 1080, "expire": 100_000, "headers": [:] as [String: String]]
     if let audio { json["audio_url"] = audio }
     return try! JSONDecoder().decode(Resolved.self, from: JSONSerialization.data(withJSONObject: json))
 }
@@ -42,14 +43,53 @@ struct StreamRegistryTests {
 
     /// mpv may still read the previous video's stream after the next load registered; its failure isn't the new one's.
     @Test func failureOfAnEarlierLoadIsIgnored() async {
-        let registry = StreamRegistry(fetch: { _ in throw RangedStream.BadStatus(code: 403) })
+        let refusals = Mutex(2)
+        let registry = StreamRegistry(fetch: { request in
+            guard refusals.withLock({ $0 -= 1; return $0 < 0 }) else { throw RangedStream.BadStatus(code: 403) }
+            return try await oneByte(request)
+        })
         let old = registry.open(registry.register(resolved(audio: nil)).video)!
         let current = registry.open(registry.register(resolved(audio: nil)).video)!
         #expect(await readByte(old) == -1)
         #expect(registry.failure == nil)
         #expect(await readByte(current) == -1)
         #expect(registry.failure == "HTTP error 403")
+        // The next read gets through, so playback goes on and nothing has failed any more.
+        #expect(await readByte(current) == 1)
+        #expect(registry.failure == nil)
     }
+
+    /// Renews both links of a load whose links are refused, as `fresh`; returns the bytes read, and the resolves it took.
+    private func renew(as fresh: Resolved) async -> (video: Int, audio: Int, resolves: Int, failure: String?) {
+        let registry = StreamRegistry(fetch: { request in
+            guard request.url!.query!.contains("fresh") else { throw RangedStream.BadStatus(code: 403) }
+            return try await oneByte(request)
+        })
+        let resolves = Mutex(0)
+        let urls = registry.register(resolved(audio: "https://example.com/a?clen=7")) {
+            resolves.withLock { $0 += 1 }
+            return fresh
+        }
+        let video = await readByte(registry.open(urls.video)!)
+        let audio = await readByte(registry.open(urls.audio!)!)
+        return (video, audio, resolves.withLock { $0 }, registry.failure)
+    }
+
+    @Test func videoAndAudioShareOneRenewal() async {
+        let r = await renew(as: resolved(video: "https://example.com/v?clen=5&fresh", audio: "https://example.com/a?clen=7&fresh"))
+        #expect(r == (1, 1, 1, nil))
+    }
+
+    @Test func renewalToAnotherFileIsRefused() async {
+        let r = await renew(as: resolved(video: "https://example.com/v?clen=6&fresh", audio: "https://example.com/a?clen=7&fresh"))
+        #expect((r.video, r.audio) == (-1, 1))
+        #expect(r.failure == "HTTP error 403")
+    }
+}
+
+@Sendable private func oneByte(_ request: URLRequest) async throws -> (HTTPURLResponse, AsyncThrowingStream<Data, any Error>) {
+    (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+     AsyncThrowingStream { $0.yield(Data([1])); $0.finish() })
 }
 
 /// A blocking read, off the cooperative pool as on mpv's threads.
