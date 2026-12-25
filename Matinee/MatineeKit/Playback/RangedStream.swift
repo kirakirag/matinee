@@ -5,7 +5,7 @@ import Foundation
 /// Calls block; they are made on mpv's threads, never the main thread.
 /// Chunks are fetched back to back from the reader's offset (a seek to 17 with 10-byte chunks fetches 17-26, 27-36, ...)
 /// to the end of the file, one at a time; a read outside the fetched data restarts the fetching at its offset.
-/// The first chunk after a (re)start is small, so the first frame and a far seek wait for 1 MiB rather than 10.
+/// The first chunk after a (re)start is small, so the first frame and a far seek wait for 1 MB rather than 10.
 /// Bytes are readable as they arrive, not when their chunk completes.
 /// Fetching pauses while `maxAhead` bytes are held ahead of the reader, and chunks the reader has moved past are dropped
 /// (mpv keeps its own cache); the one it has just reached the end of, or is waiting on, stays for a small seek back.
@@ -31,6 +31,11 @@ public final class RangedStream: @unchecked Sendable {
 
     /// Pauses before the second and third attempt of a chunk that failed with a network error or a 5xx.
     private static let retryDelays: [Duration] = [.milliseconds(500), .seconds(1)]
+
+    /// Just under what a limited URL still serves (see `renew`), so playback starts while a fresh one is fetched.
+    public static let firstChunkSize: Int64 = 1_000_000
+    /// Fresh URLs tried for one chunk: a fresh one can be limited too.
+    private static let maxRenewals = 3
 
     private struct Chunk {
         var start: Int64
@@ -71,9 +76,10 @@ public final class RangedStream: @unchecked Sendable {
     private var readerWaiting = false
     private var cancelled = false
 
-    /// `renew` gets a URL that answered 403 (they expire after about 6 hours) and returns a fresh one for the same file.
+    /// `renew` gets a URL that answered 403 and returns a fresh one for the same file. They expire after about 6 hours,
+    /// and YouTube limits some to the file's first megabyte.
     /// `onFailure` gets a description of a failed fetch, e.g. "HTTP error 403", and nil once reading works again.
-    public init(url: URL, headers: [String: String], chunkSize: Int64 = 10 << 20, firstChunkSize: Int64 = 1 << 20, maxAhead: Int64 = 256 << 20, fetch: @escaping Fetch = RangedStream.urlSession,
+    public init(url: URL, headers: [String: String], chunkSize: Int64 = 10 << 20, firstChunkSize: Int64 = RangedStream.firstChunkSize, maxAhead: Int64 = 256 << 20, fetch: @escaping Fetch = RangedStream.urlSession,
                 renew: @escaping @Sendable (URL) async -> Source? = { _ in nil }, onFailure: @escaping @Sendable (String?) -> Void = { _ in }) {
         source = (url, headers)
         self.chunkSize = chunkSize
@@ -239,7 +245,7 @@ public final class RangedStream: @unchecked Sendable {
         let fetch = fetch
         let sizeKnown = total != nil   // then start < total, so an empty body is wrong, not the end
         p.task = Task {
-            var renewed = false
+            var renewals = 0
             for attempt in 0... {
                 do {
                     let (from, source) = self.condition.withLock { (p.next, self.source) }
@@ -249,9 +255,9 @@ public final class RangedStream: @unchecked Sendable {
                     if sizeKnown, self.condition.withLock({ p.next == from }) { throw EmptyChunk() }
                     return self.finished(p, nil)
                 } catch {
-                    if !renewed, (error as? BadStatus)?.code == 403,
+                    if renewals < Self.maxRenewals, (error as? BadStatus)?.code == 403,
                        let fresh = await self.renew(self.condition.withLock { self.source.url }) {
-                        renewed = true
+                        renewals += 1
                         self.condition.withLock { self.source = fresh }
                         continue
                     }

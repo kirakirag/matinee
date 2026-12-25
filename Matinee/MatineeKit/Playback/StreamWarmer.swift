@@ -13,7 +13,7 @@ public final class StreamWarmer: @unchecked Sendable {
     private var bytes: [String: Data] = [:]
     private var videos: [[String]] = []
 
-    public init(fetch: @escaping RangedStream.Fetch = RangedStream.urlSession, size: Int64 = 1 << 20, capacity: Int = 2) {
+    public init(fetch: @escaping RangedStream.Fetch = RangedStream.urlSession, size: Int64 = RangedStream.firstChunkSize, capacity: Int = 2) {
         upstream = fetch
         self.size = size
         self.capacity = max(capacity, 1)
@@ -23,8 +23,8 @@ public final class StreamWarmer: @unchecked Sendable {
     var warmCount: Int { lock.withLock { videos.count } }
 
     public func warm(_ r: Resolved) async {
-        guard MPVLoadPlan.usesRangedStream(r) else { return }
-        let urls = [r.videoURL] + (r.audioURL.map { [$0] } ?? [])
+        let urls = [r.videoURL, r.audioURL].compactMap { $0 }.filter(MPVLoadPlan.usesRangedStream)
+        guard !urls.isEmpty else { return }
         let keys = urls.map(\.absoluteString)
         guard lock.withLock({ !videos.contains(keys) }) else { return }
         await withTaskGroup(of: (String, Data?).self) { group in

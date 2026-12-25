@@ -256,9 +256,9 @@ struct RangedStreamTests {
 
     @Test func renewedLinkThatIsRefusedTooFailsRead() async {
         let server = FakeServer(size: 25)
-        server.errors = [RangedStream.BadStatus(code: 403), RangedStream.BadStatus(code: 403)]
+        server.errors = Array(repeating: RangedStream.BadStatus(code: 403), count: 4)
         #expect(await read(stream(server, clen: 25, renew: { ($0, [:]) }), 5) == nil)
-        #expect(server.ranges == ["0-9", "0-9"])
+        #expect(server.ranges == Array(repeating: "0-9", count: 4))   // three fresh links
     }
 
     @Test func cancelDuringBackoffReturnsPromptly() async throws {

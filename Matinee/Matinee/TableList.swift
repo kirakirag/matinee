@@ -68,6 +68,7 @@ struct TableList<Item: Identifiable & Equatable, Row: View>: NSViewRepresentable
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let c = context.coordinator
         c.parent = self
+        let inView = c.selectionInView
         if items != c.items {   // O(1) when both share storage, e.g. on a selection-only update
             let changed = RowDiff.changedRows(old: c.items, new: items)
             c.items = items
@@ -82,7 +83,7 @@ struct TableList<Item: Identifiable & Equatable, Row: View>: NSViewRepresentable
             // or every later update compares all rows element by element (~9 ms for 20,000 rows).
             c.items = items
         }
-        c.applySelection()
+        c.applySelection(follow: inView)
         if focusRequest != c.focusRequest, let table = c.table {
             c.focusRequest = focusRequest
             DispatchQueue.main.async { table.window?.makeFirstResponder(table) }
@@ -159,6 +160,7 @@ struct TableList<Item: Identifiable & Equatable, Row: View>: NSViewRepresentable
             guard !applying, let table, let parent else { return }
             let r = table.selectedRow
             let id = r >= 0 && r < items.count ? items[r].id : nil
+            applied = id
             if id != parent.selection { parent.selection = id }
             if r >= 0 { table.scrollRowToVisible(r) }
             dwell?.cancel()
@@ -171,16 +173,27 @@ struct TableList<Item: Identifiable & Equatable, Row: View>: NSViewRepresentable
             }
         }
 
+        /// The selection last put in the table.
+        private var applied: Item.ID?
 
-        /// Mirrors the binding into the table without echoing it back.
-        func applySelection() {
+        var selectionInView: Bool {
+            guard let table, table.selectedRow >= 0 else { return false }
+            let row = table.rect(ofRow: table.selectedRow), visible = table.visibleRect
+            return visible.minY <= row.minY && row.maxY <= visible.maxY
+        }
+
+        /// Mirrors the binding into the table without echoing it back. Reloading clears the table's selection; putting
+        /// the same one back scrolls to it only if it was in view (`follow`), or loading a page would undo a scroll.
+        func applySelection(follow: Bool) {
             guard let table, let parent else { return }
             let want = parent.selection.flatMap { id in items.firstIndex { $0.id == id } } ?? -1
+            let scrolls = follow || parent.selection != applied
+            applied = want >= 0 ? parent.selection : nil
             guard want != table.selectedRow else { return }
             applying = true
             if want >= 0 {
                 table.selectRowIndexes([want], byExtendingSelection: false)
-                table.scrollRowToVisible(want)
+                if scrolls { table.scrollRowToVisible(want) }
             } else {
                 table.deselectAll(nil)
             }

@@ -23,7 +23,7 @@ final class MPVPlayer {
         "tls-verify": "yes", "tls-ca-file": "/etc/ssl/cert.pem",
     ]
 
-    private enum Observed: UInt64 { case timePos = 1, duration, pause, eofReached, volume, speed, pausedForCache, videoTrack, audioTrack, cachedUntil }
+    private enum Observed: UInt64 { case timePos = 1, duration, pause, eofReached, volume, speed, pausedForCache, videoTrack, audioTrack, cachedUntil, audioPos }
 
     private static let log = Logger(subsystem: "local.kirakirag.matinee", category: "mpv")
     /// Times a load's video is brought back after mpv drops it, before it is left as it is.
@@ -89,6 +89,8 @@ final class MPVPlayer {
     private var duration: Double?
     /// Where the video mpv has fetched ends.
     private var cachedUntil = 0.0
+    /// Nil while there is sound.
+    private var silentSince: ContinuousClock.Instant?
 
     /// `streamFetch` is what the ranged streams fetch with (StreamWarmer's, so prefetched first bytes are used).
     init?(streamFetch: @escaping RangedStream.Fetch = RangedStream.urlSession) {
@@ -140,6 +142,7 @@ final class MPVPlayer {
         mpv_observe_property(handle, Observed.videoTrack.rawValue, "current-tracks/video/id", MPV_FORMAT_INT64)
         mpv_observe_property(handle, Observed.audioTrack.rawValue, "current-tracks/audio/id", MPV_FORMAT_INT64)
         mpv_observe_property(handle, Observed.cachedUntil.rawValue, "demuxer-cache-time", MPV_FORMAT_DOUBLE)
+        mpv_observe_property(handle, Observed.audioPos.rawValue, "audio-pts", MPV_FORMAT_DOUBLE)
         glView?.firstFrame = { [weak self] in self?.onFirstFrame?() }
         glView?.onFailure = { [weak self] message in
             self?.stop()
@@ -186,7 +189,7 @@ final class MPVPlayer {
         seeks.reset()
         forgetFile()
         expectsAudio = r.audioURL != nil
-        let plan = MPVLoadPlan(r, start: start, streams: MPVLoadPlan.usesRangedStream(r) ? streams.register(r, renew: renew) : nil)
+        let plan = MPVLoadPlan(r, start: start, streams: streams.register(r, renew: renew))
         command(["change-list", "http-header-fields", "clr", ""])
         for field in plan.headerFields { command(["change-list", "http-header-fields", "append", field]) }
         if let ua = plan.userAgent { setProperty("user-agent", ua) }
@@ -374,6 +377,7 @@ final class MPVPlayer {
                 waitingForFirstFrame = glView == nil
                 onFileLoaded?()
             case MPV_EVENT_PLAYBACK_RESTART:
+                silentSince = .now   // the sound starts a moment later
                 if fileLoaded, !audioChecked {
                     audioChecked = true
                     if expectsAudio, audioTrack == nil {
@@ -431,9 +435,11 @@ final class MPVPlayer {
             guard let position = value?.assumingMemoryBound(to: Double.self).pointee else { return }
             self.position = position
             guard !seeks.isSeeking else { return }
-            // To mpv a failed fetch is the end of the video: the picture would freeze while the sound goes on.
-            if fileLoaded, streams.failure != nil, position > cachedUntil { onEndOfFile?() }
+            // To mpv a failed fetch is the end of that stream: the picture would freeze, or the sound stop, while the
+            // other goes on.
             let now = ContinuousClock.now
+            let silent = expectsAudio && silentSince.map { now - $0 > .seconds(1) } ?? false
+            if fileLoaded, streams.failure != nil, silent || position > cachedUntil { onEndOfFile?() }
             guard now - lastTimeReport >= .milliseconds(250) else { return }
             lastTimeReport = now
             onTime?(position, duration)
@@ -460,6 +466,8 @@ final class MPVPlayer {
             }
         case .cachedUntil:
             cachedUntil = value?.assumingMemoryBound(to: Double.self).pointee ?? 0
+        case .audioPos:
+            silentSince = value == nil ? silentSince ?? .now : nil
         case .audioTrack:
             audioTrack = value?.assumingMemoryBound(to: Int64.self).pointee
         }

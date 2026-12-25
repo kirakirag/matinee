@@ -49,8 +49,6 @@ struct MPVLoadPlanTests {
 
     @Test func videoplaybackGoesThroughRangedStream() {
         let r = resolved(video: "https://rr1---sn-x.googlevideo.com/videoplayback?id=1", audio: "https://rr2---sn-x.googlevideo.com/videoplayback?id=2")
-        #expect(MPVLoadPlan.usesRangedStream(r))
-        #expect(MPVLoadPlan.usesRangedStream(resolved(video: "https://rr1---sn-x.googlevideo.com/videoplayback?id=1")))
         let plan = MPVLoadPlan(r, start: 0, streams: (video: "matinee-yt://v/t", audio: "matinee-yt://a/t"))
         #expect(plan.loadfile == ["loadfile", "matinee-yt://v/t", "replace", "-1", "audio-file=%16%matinee-yt://a/t"])
     }
@@ -59,10 +57,12 @@ struct MPVLoadPlanTests {
     @Test func otherURLsAreLoadedDirectly() {
         let manifest = "https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/1/index.m3u8"
         let media = "https://rr1---sn-x.googlevideo.com/videoplayback?id=1"
-        #expect(!MPVLoadPlan.usesRangedStream(resolved(video: manifest)))
-        #expect(!MPVLoadPlan.usesRangedStream(resolved(video: "https://example.com/videoplayback?id=1")))
-        #expect(!MPVLoadPlan.usesRangedStream(resolved(video: "https://rr1---sn-x.googlevideo.com/videoplayback")))
-        #expect(!MPVLoadPlan.usesRangedStream(resolved(video: media, audio: manifest)))
-        #expect(MPVLoadPlan(resolved(video: manifest), start: 0).loadfile == ["loadfile", manifest, "replace", "-1"])
+        let streams = (video: "matinee-yt://v/t", audio: "matinee-yt://a/t")
+        for url in [manifest, "https://example.com/videoplayback?id=1", "https://rr1---sn-x.googlevideo.com/videoplayback"] {
+            #expect(MPVLoadPlan(resolved(video: url), start: 0, streams: streams).loadfile == ["loadfile", url, "replace", "-1"])
+        }
+        // 1080p Premium is HLS with ordinary audio.
+        let plan = MPVLoadPlan(resolved(video: manifest, audio: media), start: 0, streams: streams)
+        #expect(plan.loadfile == ["loadfile", manifest, "replace", "-1", "audio-file=%16%matinee-yt://a/t"])
     }
 }
