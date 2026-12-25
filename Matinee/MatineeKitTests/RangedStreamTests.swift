@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import MatineeKit
 
@@ -254,11 +255,11 @@ struct RangedStreamTests {
         #expect(server.requests.last?.value(forHTTPHeaderField: "A") == "b")
     }
 
-    @Test func renewedLinkThatIsRefusedTooFailsRead() async {
-        let server = FakeServer(size: 25)
-        server.errors = Array(repeating: RangedStream.BadStatus(code: 403), count: 4)
-        #expect(await read(stream(server, clen: 25, renew: { ($0, [:]) }), 5) == nil)
-        #expect(server.ranges == Array(repeating: "0-9", count: 4))   // three fresh links
+    @Test func refusedLinksAreRenewedUntilThereAreNoMore() async {
+        let server = FakeServer(size: 25), left = Mutex(2)
+        server.errors = Array(repeating: RangedStream.BadStatus(code: 403), count: 3)
+        #expect(await read(stream(server, clen: 25, renew: { url in left.withLock { $0 -= 1; return $0 >= 0 } ? (url, [:]) : nil }), 5) == nil)
+        #expect(server.ranges == Array(repeating: "0-9", count: 3))
     }
 
     @Test func cancelDuringBackoffReturnsPromptly() async throws {

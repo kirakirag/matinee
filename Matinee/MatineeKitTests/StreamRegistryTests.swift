@@ -80,6 +80,21 @@ struct StreamRegistryTests {
         #expect(r == (1, 1, 1, nil))
     }
 
+    /// Every read of every stream together: mpv reads a failed stream again, and each try would be another resolve.
+    @Test func aLoadIsResolvedAgainAtMostThreeTimes() async {
+        let registry = StreamRegistry(fetch: { _ in throw RangedStream.BadStatus(code: 403) }), resolves = Mutex(0)
+        let urls = registry.register(resolved(audio: "https://example.com/a?clen=7")) {
+            let n = resolves.withLock { $0 += 1; return $0 }
+            return resolved(video: "https://example.com/v?clen=5&n=\(n)", audio: "https://example.com/a?clen=7&n=\(n)")
+        }
+        let video = registry.open(urls.video)!, audio = registry.open(urls.audio!)!
+        for _ in 0..<3 {
+            #expect(await readByte(video) == -1)
+            #expect(await readByte(audio) == -1)
+        }
+        #expect(resolves.withLock { $0 } == 3)
+    }
+
     @Test func renewalToAnotherFileIsRefused() async {
         let r = await renew(as: resolved(video: "https://example.com/v?clen=6&fresh", audio: "https://example.com/a?clen=7&fresh"))
         #expect((r.video, r.audio) == (-1, 1))

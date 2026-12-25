@@ -34,8 +34,6 @@ public final class RangedStream: @unchecked Sendable {
 
     /// Just under what a limited URL still serves (see `renew`), so playback starts while a fresh one is fetched.
     public static let firstChunkSize: Int64 = 1_000_000
-    /// Fresh URLs tried for one chunk: a fresh one can be limited too.
-    private static let maxRenewals = 3
 
     private struct Chunk {
         var start: Int64
@@ -77,7 +75,7 @@ public final class RangedStream: @unchecked Sendable {
     private var cancelled = false
 
     /// `renew` gets a URL that answered 403 and returns a fresh one for the same file. They expire after about 6 hours,
-    /// and YouTube limits some to the file's first megabyte.
+    /// and YouTube limits some to the file's first megabyte, fresh ones too: it is asked again until it returns nil.
     /// `onFailure` gets a description of a failed fetch, e.g. "HTTP error 403", and nil once reading works again.
     public init(url: URL, headers: [String: String], chunkSize: Int64 = 10 << 20, firstChunkSize: Int64 = RangedStream.firstChunkSize, maxAhead: Int64 = 256 << 20, fetch: @escaping Fetch = RangedStream.urlSession,
                 renew: @escaping @Sendable (URL) async -> Source? = { _ in nil }, onFailure: @escaping @Sendable (String?) -> Void = { _ in }) {
@@ -245,7 +243,6 @@ public final class RangedStream: @unchecked Sendable {
         let fetch = fetch
         let sizeKnown = total != nil   // then start < total, so an empty body is wrong, not the end
         p.task = Task {
-            var renewals = 0
             for attempt in 0... {
                 do {
                     let (from, source) = self.condition.withLock { (p.next, self.source) }
@@ -255,9 +252,8 @@ public final class RangedStream: @unchecked Sendable {
                     if sizeKnown, self.condition.withLock({ p.next == from }) { throw EmptyChunk() }
                     return self.finished(p, nil)
                 } catch {
-                    if renewals < Self.maxRenewals, (error as? BadStatus)?.code == 403,
+                    if (error as? BadStatus)?.code == 403,
                        let fresh = await self.renew(self.condition.withLock { self.source.url }) {
-                        renewals += 1
                         self.condition.withLock { self.source = fresh }
                         continue
                     }

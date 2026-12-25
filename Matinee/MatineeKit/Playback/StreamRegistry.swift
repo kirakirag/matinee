@@ -13,6 +13,9 @@ public final class StreamRegistry: @unchecked Sendable {
     private var resolved: Resolved?
     private var lastFailure: String?
     private var renew: Renew = { nil }
+    /// Resolves left for this load. Refusals often mean YouTube distrusts the connection, and more resolves end in its
+    /// bot check, which stops every video.
+    private var renewalsLeft = 0
     /// Every stream opened, kept until the registry goes: mpv can call a stream's cancel callback right after closing
     /// it, so mpv's own reference can't be the last. A closed stream is cancelled and holds no data.
     private var opened: [RangedStream] = []
@@ -31,6 +34,7 @@ public final class StreamRegistry: @unchecked Sendable {
             resolved = r
             lastFailure = nil
             self.renew = renew
+            renewalsLeft = 3
         }
         return ("\(Self.scheme)://v/\(t)", r.audioURL.map { _ in "\(Self.scheme)://a/\(t)" })
     }
@@ -69,7 +73,11 @@ public final class StreamRegistry: @unchecked Sendable {
     private func renewed(_ url: URL, load: String) async -> RangedStream.Source? {
         guard var fresh = lock.withLock({ token == load ? resolved : nil }) else { return nil }
         if url == fresh.videoURL || url == fresh.audioURL {
-            guard let r = await lock.withLock({ renew })() else { return nil }
+            let renew = lock.withLock { () -> Renew? in
+                renewalsLeft -= 1
+                return renewalsLeft >= 0 ? self.renew : nil
+            }
+            guard let r = await renew?() else { return nil }
             fresh = r
             lock.withLock { if token == load { resolved = r } }
         }
