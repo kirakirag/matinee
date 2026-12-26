@@ -231,7 +231,7 @@ final class ForYouModel {
             func elapsed() -> String { String(format: "%.1f s", (ContinuousClock.now - start) / .seconds(1)) }
             do {
                 try Task.checkCancellation()
-                // 1. Descriptions for the history and the top candidates, at most 60 fetched.
+                // 1. Descriptions for the history and the top candidates.
                 let descriptions = try await rankingText.descriptions(seeds: seeds, ranked: ranked)
                 try Task.checkCancellation()
                 log.info("refine: \(descriptions.count) descriptions known at \(elapsed(), privacy: .public)")

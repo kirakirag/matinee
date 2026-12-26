@@ -193,6 +193,20 @@ class WorkerTests(unittest.TestCase):
         StubYDL.closed = 0
         StubYDL.downloader = None
 
+    def test_dispatch_uses_ios_overrides_and_rejects_malformed_operations(self):
+        import io
+        import json
+        requests = [dict(rid=i, op=op) for i, op in enumerate(['warm', 'resolve', ['unknown']])]
+        stdin = io.StringIO(''.join(json.dumps(req) + '\n' for req in requests))
+        stdout = io.StringIO()
+        with unittest.mock.patch.object(worker, 'warm') as warm, \
+                unittest.mock.patch.object(worker, 'resolve', return_value={'title': 'iOS'}):
+            worker.main(stdin, stdout)
+        replies = {r['rid']: r for r in map(json.loads, stdout.getvalue().splitlines()[1:])}
+        warm.assert_called_once_with()
+        self.assertEqual(replies[1]['title'], 'iOS')
+        self.assertEqual(replies[2]['error'], 'unknown op')
+
     def test_entry_kinds(self):
         v = worker.entry_of(video(1, duration=61, view_count=7, channel='C', channel_id=CHANNEL,
                                   thumbnails=[{'url': 'http://a/x'}, {'url': 'https://a/1'}, {'url': 'https://a/2'},

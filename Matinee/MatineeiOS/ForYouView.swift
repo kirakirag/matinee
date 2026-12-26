@@ -239,7 +239,7 @@ final class ForYouModel {
                 try Task.checkCancellation()
                 guard !(self.isPlaying?() ?? false) else { return }
 
-                // 1. Descriptions for seeds + top candidates (paced 1 s apart by worker, capped at 60).
+                // 1. Descriptions for seeds + top candidates.
                 let descriptions = try await rankingText.descriptions(seeds: seeds, ranked: ranked)
                 try Task.checkCancellation()
                 guard !(self.isPlaying?() ?? false) else { return }

@@ -34,37 +34,41 @@ public enum Recommender {
         // A large Takeout export can contain hundreds of thousands of IDs. Keep this set small
         // because we re-rank as each list arrives.
         let excluded = hiddenVideos.union(seeds.map(\.videoId))
-        var score: [String: Double] = [:]
-        var entry: [String: ListedEntry] = [:]
-        var order: [String] = []   // first appearance, for stable ties
+        var scores: [String: Double] = [:]
+        var entries: [ListedEntry] = []   // first appearance, for stable ties
         for (i, seed) in seeds.enumerated() {
             let weight = pow(recency, Double(i))
             for (position, e) in seed.related.enumerated() where e.kind == .video && e.hasValidID
                 && !watched.contains(e.id) && !excluded.contains(e.id)
                 && !(e.channelId.map(hiddenChannels.contains) ?? false) {
-                if entry[e.id] == nil { entry[e.id] = e; order.append(e.id) }
-                score[e.id, default: 0] += weight / Double(1 + position)
+                if scores[e.id] == nil { entries.append(e) }
+                scores[e.id, default: 0] += weight / Double(1 + position)
             }
         }
-        for (id, e) in entry {
-            guard let channel = e.channelId else { continue }
-            if subscribed.contains(channel) {
-                score[id]! *= subscribedWeight
-            } else if let n = channelWatches[channel], n > 0 {
-                score[id]! *= 1 + channelWeight * log(1 + Double(n))
+
+        // Keep hash lookups out of the greedy scan by carrying just array positions and scores.
+        var remaining = entries.enumerated().map { index, entry in
+            var score = scores[entry.id]!
+            if let channel = entry.channelId {
+                if subscribed.contains(channel) {
+                    score *= subscribedWeight
+                } else if let n = channelWatches[channel], n > 0 {
+                    score *= 1 + channelWeight * log(1 + Double(n))
+                }
             }
+            if let z = affinity[entry.id] { score *= exp(affinityWeight * z) }
+            return (index: index, score: score)
         }
-        for (id, z) in affinity where score[id] != nil { score[id]! *= exp(affinityWeight * z) }
-        // Greedy: the best remaining each time, then that channel's others count less.
-        var remaining = order
         var result: [ListedEntry] = []
         while !remaining.isEmpty, result.count < limit {
             var best = 0
-            for i in remaining.indices.dropFirst() where score[remaining[i]]! > score[remaining[best]]! { best = i }
-            let picked = entry[remaining.remove(at: best)]!
+            for i in remaining.indices.dropFirst() where remaining[i].score > remaining[best].score { best = i }
+            let picked = entries[remaining.remove(at: best).index]
             result.append(picked)
             if let channel = picked.channelId {
-                for id in remaining where entry[id]!.channelId == channel { score[id]! *= channelRepeat }
+                for i in remaining.indices where entries[remaining[i].index].channelId == channel {
+                    remaining[i].score *= channelRepeat
+                }
             }
         }
         return result

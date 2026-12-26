@@ -75,10 +75,7 @@ class RequestLog:
         if DEBUG:
             print(msg, file=sys.stderr, flush=True)
 
-    def info(self, msg):
-        self._see(msg)
-        if DEBUG:
-            print(msg, file=sys.stderr, flush=True)
+    info = debug
 
     def warning(self, msg):
         self._see(msg)
@@ -112,13 +109,33 @@ def expire_of(url):
         return 0
 
 
-def resolve(req):
+def video_id(req):
     vid = req.get('id')
-    clients = req.get('clients')
     if not isinstance(vid, str) or not ID_RE.match(vid):
         raise ValueError('invalid video id')
+    return vid
+
+
+def player_clients(req):
+    clients = req.get('clients')
     if clients is not None and not (isinstance(clients, list) and all(isinstance(c, str) for c in clients)):
         raise ValueError('invalid clients')
+    return clients
+
+
+def video_metadata(info):
+    return {
+        'title': info.get('title'),
+        'channel': info.get('channel'),
+        'channel_id': info.get('channel_id'),
+        'duration': info.get('duration'),
+        'subtitles': subtitles_of(info),
+    }
+
+
+def resolve(req):
+    vid = video_id(req)
+    clients = player_clients(req)
     max_height = valid_max_height(req)
     log = RequestLog()
     with yt_dlp.YoutubeDL(options(log, clients, max_height)) as ydl:
@@ -139,11 +156,7 @@ def resolve(req):
                              if f.get('vcodec') not in (None, 'none') and f.get('height')
                              and str(f.get('url', '')).startswith('https://')}, reverse=True),
         'jsc': log.jsc,
-        'title': info.get('title'),
-        'channel': info.get('channel'),
-        'channel_id': info.get('channel_id'),
-        'duration': info.get('duration'),
-        'subtitles': subtitles_of(info),
+        **video_metadata(info),
         'audio_tracks': audio_tracks_of(info, audio),
     }
 
@@ -153,12 +166,8 @@ HLS_FAST_CLIENTS = ['visionos']
 
 
 def hls_op(req):
-    vid = req.get('id')
-    clients = req.get('clients')
-    if not isinstance(vid, str) or not ID_RE.match(vid):
-        raise ValueError('invalid video id')
-    if clients is not None and not (isinstance(clients, list) and all(isinstance(c, str) for c in clients)):
-        raise ValueError('invalid clients')
+    vid = video_id(req)
+    clients = player_clients(req)
     # The visionos client alone returns the HLS master playlist with one request and no JS challenge (about 1 s
     # against 5 s for the default clients); the default clients are the fallback when it returns none.
     attempts = [clients] if clients is not None else [HLS_FAST_CLIENTS, None]
@@ -193,11 +202,7 @@ def hls_op(req):
                             reverse=True),
         'available_at': max((f.get('available_at') or 0) for f in formats) if formats else 0,
         'jsc': log.jsc,
-        'title': info.get('title'),
-        'channel': info.get('channel'),
-        'channel_id': info.get('channel_id'),
-        'duration': info.get('duration'),
-        'subtitles': subtitles_of(info),
+        **video_metadata(info),
     }
 
 
@@ -216,8 +221,7 @@ def subtitles_of(info):
         if not f:
             return None
         name = f.get('name') if isinstance(f.get('name'), str) else ''
-        if name.endswith(' (Original)'):
-            name = name[:-len(' (Original)')]
+        name = name.removesuffix(' (Original)')
         return {'lang': lang, 'name': name or lang, 'url': f['url'], 'auto': auto}
 
     out = [track(lang, fs, False) for lang, fs in (info.get('subtitles') or {}).items() if lang != 'live_chat']
@@ -321,9 +325,12 @@ def page(items, n):
     return out, True
 
 
-def add_cursor(ydl, items, key, threads=None):
-    """Keeps a listing open for `more`, which replies with its next items under `key`, and for `replies`."""
+def next_cursor(ydl, items, key, done, threads=None):
+    """Keep the session open only while there's another page or replies to fetch."""
     global _next_cursor
+    if done and not threads:
+        ydl.close()
+        return None
     with CURSORS_LOCK:
         cursor = _next_cursor
         _next_cursor += 1
@@ -361,19 +368,14 @@ def list_op(req):
     except BaseException:
         ydl.close()
         raise
-    result = {
+    return {
         'title': info.get('title'),
         'channel_id': info.get('channel_id'),
         'channel': info.get('channel') or info.get('uploader'),
         'entries': out,
         'done': done,
-        'cursor': None,
+        'cursor': next_cursor(ydl, entries, 'entries', done),
     }
-    if done:
-        ydl.close()
-        return result
-    result['cursor'] = add_cursor(ydl, entries, 'entries')
-    return result
 
 
 def held_cursor(cursor):
@@ -516,10 +518,8 @@ def PlanSizes(progress):
 
 def download_op(req, emit):
     rid = req.get('rid')
-    vid = req.get('id')
+    vid = video_id(req)
     directory = req.get('dir')
-    if not isinstance(vid, str) or not ID_RE.match(vid):
-        raise ValueError('invalid video id')
     if not isinstance(directory, str) or not os.path.isabs(directory) or not os.path.isdir(directory):
         raise ValueError('invalid dir')
     max_height = valid_max_height(req)
@@ -581,11 +581,7 @@ def download_op(req, emit):
     return {
         'file': file,
         'bytes': os.path.getsize(file),
-        'title': info.get('title'),
-        'channel': info.get('channel'),
-        'channel_id': info.get('channel_id'),
-        'duration': info.get('duration'),
-        'subtitles': subtitles_of(info),
+        **video_metadata(info),
     }
 
 
@@ -707,9 +703,7 @@ def comment_count(ie, data):
 
 
 def comments_op(req):
-    vid = req.get('id')
-    if not isinstance(vid, str) or not ID_RE.match(vid):
-        raise ValueError('invalid video id')
+    vid = video_id(req)
     n = req.get('n')
     n = min(max(n, 1), MAX_COMMENTS) if type(n) is int else 20
     opts = options(RequestLog(), None)
@@ -731,12 +725,8 @@ def comments_op(req):
         ydl.close()
         raise
     count = comment_count(ie, data)
-    result = {'comments': out, 'count': count if type(count) is int else None, 'done': done, 'cursor': None}
-    if done and not threads:
-        ydl.close()
-    else:
-        result['cursor'] = add_cursor(ydl, comments, 'comments', threads)
-    return result
+    return {'comments': out, 'count': count if type(count) is int else None, 'done': done,
+            'cursor': next_cursor(ydl, comments, 'comments', done, threads)}
 
 
 def replies_op(req):
@@ -798,10 +788,10 @@ def channel_playlists(data):
             if not isinstance(lockup, dict) or lockup.get('contentType') != 'LOCKUP_CONTENT_TYPE_PLAYLIST':
                 continue
             meta = dig(lockup, 'metadata', 'lockupMetadataViewModel')
-            owners = [dig(run, 'onTap', 'innertubeCommand', 'browseEndpoint', 'browseId')
+            owners = (dig(run, 'onTap', 'innertubeCommand', 'browseEndpoint', 'browseId')
                       for row in items(meta, 'metadata', 'contentMetadataViewModel', 'metadataRows')
                       for part in items(row, 'metadataParts')
-                      for run in items(part, 'text', 'commandRuns')]
+                      for run in items(part, 'text', 'commandRuns'))
             found.append((lockup.get('contentId'), dig(meta, 'title', 'content'),
                           owner if owner in owners else None))
     out, seen = [], set()
@@ -838,7 +828,9 @@ def related_videos(data):
             seen.add(vid)
             meta = dig(lockup, 'metadata', 'lockupMetadataViewModel')
             rows = items(meta, 'metadata', 'contentMetadataViewModel', 'metadataRows')
-            parts = [[dig(p, 'text', 'content') for p in items(r, 'metadataParts')] for r in rows]
+            # Only the first item in each of the first two rows is used.
+            channel, views = (dig(items(row, 'metadataParts'), 0, 'text', 'content')
+                              for row in (dig(rows, 0), dig(rows, 1)))
             channel_id = dig(meta, 'image', 'decoratedAvatarViewModel', 'rendererContext', 'commandContext', 'onTap',
                              'innertubeCommand', 'browseEndpoint', 'browseId')
             badge = next((dig(b, 'thumbnailBadgeViewModel', 'text')
@@ -849,24 +841,30 @@ def related_videos(data):
                 'kind': 'video',
                 'id': vid,
                 'title': title if isinstance(title, str) else '',
-                'channel': parts[0][0] if parts and parts[0] and isinstance(parts[0][0], str) else None,
+                'channel': channel if isinstance(channel, str) else None,
                 'channel_id': channel_id if isinstance(channel_id, str) and CHANNEL_ID_RE.fullmatch(channel_id) else None,
                 'duration': seconds_of(badge),
-                'views': count_of(parts[1][0]) if len(parts) > 1 and parts[1] else None,
+                'views': count_of(views),
                 'thumbnail': None,   # the app shows DeArrow's or the video's own frame, never YouTube's designed one
                 'count': None,
             })
     return out
 
 
-def related_op(req):
-    vid = req.get('id')
-    if not isinstance(vid, str) or not ID_RE.match(vid):
-        raise ValueError('invalid video id')
+def watch_data(req):
+    # yt-dlp's resolve info omits the watch page's recommendations.
+    vid = video_id(req)
     with yt_dlp.YoutubeDL(options(RequestLog(), None)) as ydl:
         ie = ydl.get_info_extractor('Youtube')
-        data = ie.extract_yt_initial_data(vid, watch_page(ie, vid))
-    return {'videos': related_videos(data)}
+        return ie.extract_yt_initial_data(vid, watch_page(ie, vid))
+
+
+def related_op(req):
+    return {'videos': related_videos(watch_data(req))}
+
+
+def playlists_op(req):
+    return {'playlists': channel_playlists(watch_data(req))}
 
 
 MAX_DESCRIPTIONS = 60
@@ -932,17 +930,6 @@ def descriptions_op(req):
     return {'descriptions': out, 'stopped': stopped}
 
 
-def playlists_op(req):
-    vid = req.get('id')
-    if not isinstance(vid, str) or not ID_RE.match(vid):
-        raise ValueError('invalid video id')
-    # yt-dlp's resolve info doesn't carry the watch page's recommendations, so read the page itself.
-    with yt_dlp.YoutubeDL(options(RequestLog(), None)) as ydl:
-        ie = ydl.get_info_extractor('Youtube')
-        data = ie.extract_yt_initial_data(vid, watch_page(ie, vid))
-    return {'playlists': channel_playlists(data)}
-
-
 def warm():
     """Loads what the first request needs. The iOS app, which runs this module in-process, replaces it."""
     subprocess.run([os.environ['MATINEE_DENO'], '--version'], capture_output=True, timeout=60, check=True)
@@ -971,39 +958,30 @@ def main(stdin=None, stdout=None):
                 pool.submit(run, req, rid, out_lock, stdout)
 
 
+# iOS replaces resolve and warm after import. Keep those lookups dynamic.
+OPERATIONS = {
+    'hls': hls_op, 'list': list_op, 'more': more_op, 'cancel': cancel_op,
+    'comments': comments_op, 'replies': replies_op, 'playlists': playlists_op,
+    'related': related_op, 'descriptions': descriptions_op,
+}
+
+
 def run(req, rid, out_lock, stdout):
     t0 = time.perf_counter()
     out = {'rid': rid, 'ok': False, 'error': None}
     try:
-        if req.get('op') == 'warm':
+        op = req.get('op')
+        if op == 'warm':
             warm()
-        elif req.get('op') == 'resolve':
+        elif op == 'resolve':
             out.update(resolve(req))
-        elif req.get('op') == 'hls':
-            out.update(hls_op(req))
-        elif req.get('op') == 'list':
-            out.update(list_op(req))
-        elif req.get('op') == 'more':
-            out.update(more_op(req))
-        elif req.get('op') == 'download':
+        elif op == 'download':
             def emit(event):
                 with out_lock:
                     print(json.dumps({'rid': rid, **event}), file=stdout, flush=True)
             out.update(download_op(req, emit))
-        elif req.get('op') == 'comments':
-            out.update(comments_op(req))
-        elif req.get('op') == 'replies':
-            out.update(replies_op(req))
-        elif req.get('op') == 'cancel':
-            out.update(cancel_op(req))
-
-
-        elif req.get('op') == 'playlists':
-            out.update(playlists_op(req))
-        elif req.get('op') == 'related':
-            out.update(related_op(req))
-        elif req.get('op') == 'descriptions':
-            out.update(descriptions_op(req))
+        elif isinstance(op, str) and op in OPERATIONS:
+            out.update(OPERATIONS[op](req))
         else:
             raise ValueError('unknown op')
         out['ok'] = True

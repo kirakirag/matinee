@@ -10,7 +10,7 @@ public struct SQLiteError: LocalizedError, CustomStringConvertible {
 
 /// A value bound to a `?` parameter. SQL is never built from strings; values always go through here.
 enum SQLValue {
-    case text(String), int(Int), real(Double), blob(Data), null
+    case text(String), int(Int), real(Double), vector([Float]), null
 }
 
 private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
@@ -45,12 +45,14 @@ final class SQLite {
         sqlite3_close_v2(db)
     }
 
+    /// One-time migration SQL can contain multiple statements. Keep it out of the prepared statement cache.
+    func executeScript(_ sql: String) throws {
+        let rc = sqlite3_exec(db, sql, nil, nil, nil)
+        guard rc == SQLITE_OK else { throw error(rc) }
+    }
+
     func execute(_ sql: String, _ binds: [SQLValue] = []) throws {
-        let stmt = try prepare(sql, binds)
-        defer { sqlite3_reset(stmt) }
-        var rc = sqlite3_step(stmt)
-        while rc == SQLITE_ROW { rc = sqlite3_step(stmt) }
-        guard rc == SQLITE_DONE else { throw error(rc) }
+        try forEachRow(sql, binds) { _ in }
     }
 
     func query<T>(_ sql: String, _ binds: [SQLValue] = [], row: (Row) throws -> T) throws -> [T] {
@@ -112,8 +114,8 @@ final class SQLite {
             case .text(let s): sqlite3_bind_text(stmt, idx, s, -1, SQLITE_TRANSIENT)
             case .int(let n): sqlite3_bind_int64(stmt, idx, Int64(n))
             case .real(let d): sqlite3_bind_double(stmt, idx, d)
-            case .blob(let data):
-                data.withUnsafeBytes { sqlite3_bind_blob(stmt, idx, $0.baseAddress, Int32($0.count), SQLITE_TRANSIENT) }
+            case .vector(let values):
+                values.withUnsafeBytes { sqlite3_bind_blob(stmt, idx, $0.baseAddress, Int32($0.count), SQLITE_TRANSIENT) }
             case .null: sqlite3_bind_null(stmt, idx)
             }
             guard rc == SQLITE_OK else { throw error(rc) }
@@ -131,9 +133,15 @@ final class SQLite {
         func text(_ i: Int32) -> String? { sqlite3_column_text(stmt, i).map { String(cString: $0) } }
         func int(_ i: Int32) -> Int? { isNull(i) ? nil : Int(sqlite3_column_int64(stmt, i)) }
         func real(_ i: Int32) -> Double? { isNull(i) ? nil : sqlite3_column_double(stmt, i) }
-        func blob(_ i: Int32) -> Data? {
-            guard !isNull(i), let p = sqlite3_column_blob(stmt, i) else { return nil }
-            return Data(bytes: p, count: Int(sqlite3_column_bytes(stmt, i)))
+        /// Copy the SQLite-owned bytes directly into aligned storage before stepping to the next row.
+        func vector(_ i: Int32) -> [Float]? {
+            guard let bytes = sqlite3_column_blob(stmt, i) else { return nil }
+            let count = Int(sqlite3_column_bytes(stmt, i)) / MemoryLayout<Float>.stride
+            return Array(unsafeUninitializedCapacity: count) { buffer, initialized in
+                let destination = UnsafeMutableRawBufferPointer(buffer)
+                destination.copyMemory(from: UnsafeRawBufferPointer(start: bytes, count: destination.count))
+                initialized = count
+            }
         }
     }
 }

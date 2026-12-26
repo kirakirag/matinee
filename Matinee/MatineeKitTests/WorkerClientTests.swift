@@ -277,14 +277,14 @@ private final class Seen: @unchecked Sendable {
     #expect(lines[0].contains("\"op\":\"playlists\"") && lines[0].contains("\"id\":\"testVideo01\""))
 }
 
-@Test func descriptionsSendIdsAndReadStopped() async throws {
+@Test func descriptionsSendIds() async throws {
     let log = tempFile()
     defer { try? FileManager.default.removeItem(at: log) }
     let w = fake(env: ["MODE": "descriptions", "LOG": log.path])
     let got = try await w.descriptions(of: ["testVideo01", "aaaaaaaaaaa"])
     await #expect(throws: WorkerError.invalidID) { try await w.descriptions(of: ["--x"]) }
     await w.shutdown()
-    #expect(got.descriptions == ["testVideo01": "About it", "aaaaaaaaaaa": ""] && got.stopped)
+    #expect(got == ["testVideo01": "About it", "aaaaaaaaaaa": ""])
     let lines = try String(contentsOf: log, encoding: .utf8).split(separator: "\n")
     #expect(lines.count == 1 && lines[0].contains("\"op\":\"descriptions\"") && lines[0].contains("aaaaaaaaaaa"))
 }
@@ -295,12 +295,11 @@ private final class Seen: @unchecked Sendable {
         let log = tempFile()
         defer { try? FileManager.default.removeItem(at: log) }
         let w = fake(env: ["MODE": mode, "LOG": log.path])
-        let got = try await w.descriptions(of: ids)
+        _ = try await w.descriptions(of: ids)
         await w.shutdown()
         let lines = try String(contentsOf: log, encoding: .utf8).split(separator: "\n")
         #expect(lines.count == requests, "\(mode)")
         #expect(lines.allSatisfy { $0.components(separatedBy: "\"v0").count - 1 <= 5 }, "each request asks for at most 5")
-        #expect(got.stopped == (mode == "descriptions"))
     }
 }
 

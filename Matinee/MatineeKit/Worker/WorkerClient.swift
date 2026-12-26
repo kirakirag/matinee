@@ -27,6 +27,8 @@ public actor WorkerClient {
     private let timeout: Duration
     private let firstTimeout: Duration
     private let parallel: Int
+    /// Begun by a bot check in any reply; the lookups nobody asked for fail while it lasts.
+    nonisolated let pause: BackgroundPause?
     private static let log = Logger(subsystem: "local.kirakirag.matinee", category: "worker")
     /// MATINEE_WORKER_DEBUG=1 in the app's environment: the worker logs verbosely and its stderr is echoed.
     private static let debugEcho = ProcessInfo.processInfo.environment["MATINEE_WORKER_DEBUG"] == "1"
@@ -52,8 +54,10 @@ public actor WorkerClient {
 
     /// `connect` starts a worker; it is called again after one ends or is stopped.
     public init(connect: @escaping @Sendable () throws -> WorkerConnection,
-                timeout: Duration = .seconds(30), firstTimeout: Duration = .seconds(90), parallel: Int = 1) {
+                timeout: Duration = .seconds(30), firstTimeout: Duration = .seconds(90), parallel: Int = 1,
+                pause: BackgroundPause? = nil) {
         self.connect = connect
+        self.pause = pause
         self.timeout = timeout
         self.firstTimeout = firstTimeout
         self.parallel = max(parallel, 1)
@@ -62,11 +66,12 @@ public actor WorkerClient {
     #if os(macOS)
     /// The worker as a process of its own.
     public init(executable: URL, arguments: [String], workingDirectory: URL, environment: [String: String],
-                timeout: Duration = .seconds(30), firstTimeout: Duration = .seconds(90), parallel: Int = 1) {
+                timeout: Duration = .seconds(30), firstTimeout: Duration = .seconds(90), parallel: Int = 1,
+                pause: BackgroundPause? = nil) {
         self.init(connect: {
             try Self.launch(executable: executable, arguments: arguments, workingDirectory: workingDirectory,
                             environment: environment)
-        }, timeout: timeout, firstTimeout: firstTimeout, parallel: parallel)
+        }, timeout: timeout, firstTimeout: firstTimeout, parallel: parallel, pause: pause)
     }
 
     /// The worker bundled in `Runtime.bundle`, run with its cwd and caches in the container's Caches folder.
@@ -92,7 +97,8 @@ public actor WorkerClient {
             workingDirectory: caches,
             environment: environment,
             timeout: timeout,
-            parallel: parallel)
+            parallel: parallel,
+            pause: .shared)
     }
 
     private static func launch(executable: URL, arguments: [String], workingDirectory: URL,
@@ -172,31 +178,32 @@ public actor WorkerClient {
     public func related(of id: String) async throws -> [ListedEntry] {
         guard VideoID.isValid(id) else { throw WorkerError.invalidID }
         struct Reply: Decodable { let videos: [ListedEntry] }
+        try checkPause()
         let reply: Reply = try await request(["op": "related", "id": id])
         return reply.videos.filter(\.hasValidID)
     }
 
     /// Cleaned descriptions of the videos, fetched a second apart: 5 per request, so each stays well inside the
-    /// request timeout (which would restart the worker), with `pause` between requests. `stopped`: YouTube throttled,
-    /// so the rest are missing and the caller shouldn't ask again this session.
-    public func descriptions(of ids: [String], pause: Duration = .seconds(1)) async throws
-        -> (descriptions: [String: String], stopped: Bool) {
+    /// request timeout (which would restart the worker), with a second between requests. A bot check ends it early.
+    public func descriptions(of ids: [String]) async throws -> [String: String] {
         guard ids.allSatisfy(VideoID.isValid) else { throw WorkerError.invalidID }
         struct Reply: Decodable { let descriptions: [String: String]; let stopped: Bool }
         var out: [String: String] = [:]
         for start in stride(from: 0, to: ids.count, by: 5) {
-            if start > 0 { try await Task.sleep(for: pause) }
+            if start > 0 { try await Task.sleep(for: .seconds(1)) }
+            if pause?.isActive == true { break }
             let reply: Reply = try await request(["op": "descriptions", "ids": Array(ids[start..<min(start + 5, ids.count)])])
             out.merge(reply.descriptions.filter { VideoID.isValid($0.key) }) { $1 }
-            if reply.stopped { return (out, true) }
+            if reply.stopped { break }
         }
-        return (out, false)
+        return out
     }
 
     /// Playlists of the video's channel that may contain it; the caller checks membership.
     public func playlists(of id: String) async throws -> [ChannelPlaylist] {
         guard VideoID.isValid(id) else { throw WorkerError.invalidID }
         struct Reply: Decodable { let playlists: [ChannelPlaylist] }
+        try checkPause()
         let reply: Reply = try await request(["op": "playlists", "id": id], keys: .useDefaultKeys)
         return reply.playlists.filter { PlaylistID.isValid($0.id) }
     }
@@ -215,6 +222,10 @@ public actor WorkerClient {
     @discardableResult
     public func warmUp() async -> Bool {
         (try? await send(["op": "warm"])) != nil
+    }
+
+    private func checkPause() throws {
+        if pause?.isActive == true { throw WorkerError.failed("Paused for up to 12 hours: YouTube blocked this connection.") }
     }
 
     // MARK: Request queue
@@ -370,6 +381,7 @@ public actor WorkerClient {
         let ok: Bool?
         let error: String?
         let event: String?
+        let stopped: Bool?
     }
 
     private func receive(_ data: Data, from gen: Int) {
@@ -390,6 +402,7 @@ public actor WorkerClient {
         }
         guard let request = inFlight.removeValue(forKey: rid) else { return }
         request.timer?.cancel()
+        if header.stopped == true || header.error.map(BackgroundPause.isBotCheck) == true { pause?.begin() }
         if header.ok == true {
             request.continuation?.resume(returning: data)
         } else {

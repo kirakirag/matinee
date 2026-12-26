@@ -1,35 +1,38 @@
 import Foundation
 import MatineeKit
 
-/// Text and embeddings used for local ranking. Throttling applies for the whole app session.
+/// Text and embeddings used for local ranking.
 @MainActor final class RecommendationText {
-    private static let descriptionBudget = 60
+    /// Top candidates whose descriptions are used when known.
+    private static let described = 60
+    /// Each description is a watch page, and many of those in a row look like a bot: per ranking, and per 24 hours.
+    private nonisolated static let fetchLimit = 10, dailyLimit = 30
     private let store: Store
-    private var descriptionsStopped = false
-    var describe: (([String]) async throws -> (descriptions: [String: String], stopped: Bool))?
+    var describe: (([String]) async throws -> [String: String])?
 
     init(store: Store) {
         self.store = store
     }
 
-    /// Cached descriptions of `ids`, plus up to 60 fetched for the rest unless YouTube throttled this session.
+    /// Cached descriptions of the seeds and the top candidates, plus a few fetched for the rest.
     func descriptions(seeds: [String], ranked: [ListedEntry]) async throws -> [String: String] {
         let store = store
-        let ids = seeds + ranked.prefix(Self.descriptionBudget).map(\.id)
-        var known = await Task.detached { (try? store.descriptions(ids: ids)) ?? [:] }.value
+        let ids = seeds + ranked.prefix(Self.described).map(\.id)
+        var (known, today) = await Task.detached {
+            ((try? store.descriptions(ids: ids)) ?? [:],
+             (try? store.descriptionCount(since: .now.addingTimeInterval(-86400))) ?? Self.dailyLimit)
+        }.value
         try Task.checkCancellation()
-        let missing = Array(ids.filter { known[$0] == nil }.prefix(Self.descriptionBudget))
-        guard !missing.isEmpty, !descriptionsStopped, let describe else { return known }
+        let missing = Array(ids.filter { known[$0] == nil }.prefix(max(0, min(Self.fetchLimit, Self.dailyLimit - today))))
+        guard !missing.isEmpty, let describe else { return known }
         do {
-            let got = try await describe(missing)
-            if got.stopped { descriptionsStopped = true }
-            known.merge(got.descriptions) { $1 }
-            let fetched = got.descriptions
+            let fetched = try await describe(missing)
+            known.merge(fetched) { $1 }
             await Task.detached { try? store.saveDescriptions(fetched, at: .now) }.value
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            // The worker failed: titles alone for these this time.
+            // The worker failed or is paused: titles alone for these this time.
         }
         return known
     }

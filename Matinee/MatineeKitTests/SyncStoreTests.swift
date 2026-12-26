@@ -37,6 +37,16 @@ struct SyncStoreTests {
         #expect(try reopened.syncSnapshot().history == snapshot.history)
     }
 
+    @Test func failedMigrationRollsBackItsChangesAndVersion() throws {
+        let db = try SQLite(path: ":memory:")
+        try db.execute("PRAGMA user_version = 14")
+        // The ALTER succeeds, then the index creation fails because imported_watch is missing.
+        try db.execute("CREATE TABLE history(video_id TEXT PRIMARY KEY)")
+        #expect(throws: SQLiteError.self) { try Store.migrate(db) }
+        #expect(try db.query("PRAGMA user_version") { $0.int(0)! } == [14])
+        #expect(try db.query("PRAGMA table_info(history)") { $0.text(1)! } == ["video_id"])
+    }
+
     @Test func failedMergeRollsBackEveryTable() throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

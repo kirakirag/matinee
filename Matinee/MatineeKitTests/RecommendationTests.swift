@@ -139,6 +139,14 @@ private func vid(_ n: Int) -> String { String(format: "v%010d", n) }
     #expect(ranked.map(\.id) == [vid(12), vid(10), vid(11)])
 }
 
+@Test func rankingRetainsTheFirstSuggestionOnDuplicatesAndTies() {
+    let first = video(vid(2)), second = video(vid(1))
+    let duplicate = video(vid(2), channel: "different")
+    let ranked = Recommender.rank(seeds: [(vid(0), [first, second, duplicate])], watched: [],
+                                  subscribed: [], affinity: [first.id: -.infinity, second.id: -.infinity])
+    #expect(ranked == [first, second])
+}
+
 @Test func rankingDropsWatchedVideosAndTheSeedsThemselves() {
     let ranked = Recommender.rank(seeds: [(vid(0), [video(vid(1)), video(vid(2)), video(vid(3))]),
                                           (vid(1), [video(vid(0))])],
@@ -329,14 +337,18 @@ func titleVectorsAreReadFromTheStoreNextTime() async throws {
     try s.saveDescriptions([vid(1): "A lecture on attention.", vid(2): ""], at: Date(timeIntervalSince1970: 1))
     let got = try s.descriptions(ids: [vid(1), vid(2), vid(3)])
     #expect(got == [vid(1): "A lecture on attention.", vid(2): ""], "an empty description is known, so not fetched again")
+    #expect(try s.descriptionCount(since: Date(timeIntervalSince1970: 1)) == 2)
+    #expect(try s.descriptionCount(since: Date(timeIntervalSince1970: 2)) == 0)
 }
 
 @Test func e5VectorsAreStoredWithWhetherTheyReadADescription() throws {
     let s = try Store.inMemory()
-    try s.saveE5Vectors([(vid(1), true, [0.5, -1]), (vid(2), false, [1, 2])], at: Date(timeIntervalSince1970: 1))
-    let got = try s.e5Vectors(ids: [vid(1), vid(2), vid(3)])
-    #expect(got.count == 2 && got[vid(1)]?.described == true && got[vid(1)]?.vector == [0.5, -1])
-    #expect(got[vid(2)]?.described == false)
+    let vector = (0..<384).map(Float.init)
+    try s.saveE5Vectors([(vid(1), true, vector), (vid(2), false, [1, 2])], at: Date(timeIntervalSince1970: 1))
+    let got = try s.e5Vectors(ids: [vid(1), vid(2), vid(3), vid(2)])
+    #expect(got.count == 2 && got[vid(1)]?.described == true && got[vid(1)]?.vector == vector)
+    #expect(got[vid(2)]?.described == false && got[vid(2)]?.vector == [1, 2])
+    #expect(try s.e5Vectors(ids: []).isEmpty)
 }
 
 @Test func judgePromptMatchesTheBlindTestPrompt() throws {

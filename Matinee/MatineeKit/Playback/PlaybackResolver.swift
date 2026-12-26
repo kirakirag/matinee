@@ -19,15 +19,19 @@ public actor PlaybackResolver {
     private let onPrefetched: (@Sendable (Resolved) async -> Void)?
     /// Keeps results across launches, so resuming a video after a relaunch doesn't wait for yt-dlp.
     private let store: Store?
+    /// No prefetches while this is true (`BackgroundPause`).
+    private let isPaused: @Sendable () -> Bool
     /// The last visionos resolve was below what's wanted (or failed).
     private var visionosFellShort = false
 
     public init(resolve: @escaping Resolve, now: @escaping @Sendable () -> Date = Date.init,
-                onPrefetched: (@Sendable (Resolved) async -> Void)? = nil, store: Store? = nil) {
+                onPrefetched: (@Sendable (Resolved) async -> Void)? = nil, store: Store? = nil,
+                isPaused: @escaping @Sendable () -> Bool = { false }) {
         self.resolveStreams = resolve
         self.now = now
         self.onPrefetched = onPrefetched
         self.store = store
+        self.isPaused = isPaused
     }
 
     /// Forgets a video's results, e.g. after its streams answered 403: the URLs carry the IP they were resolved from,
@@ -47,7 +51,7 @@ public actor PlaybackResolver {
 
     public func prefetch(_ id: String, maxHeight: Int? = nil) {
         let key = Key(id: id, maxHeight: maxHeight)
-        if cached(key) != nil || inFlight[key] != nil || queued == key { return }
+        if isPaused() || cached(key) != nil || inFlight[key] != nil || queued == key { return }
         if prefetching == nil {
             prefetching = key
             start(key, race: false)
@@ -94,6 +98,7 @@ public actor PlaybackResolver {
         prefetching = nil
         if let next = queued {
             queued = nil
+            if isPaused() { return }
             prefetching = next
             start(next, race: false)
         }

@@ -740,7 +740,8 @@ import os
     private func lookUpStreamQualities(_ videoId: String, _ token: Int) {
         let resolver = resolver, cap = maxHeight
         Task {
-            guard let r = try? await resolver.resolve(videoId, maxHeight: cap), session.isCurrent(token) else { return }
+            guard !BackgroundPause.shared.isActive,
+                  let r = try? await resolver.resolve(videoId, maxHeight: cap), session.isCurrent(token) else { return }
             qualities = r.qualities
             adoptTracks(from: r)
         }

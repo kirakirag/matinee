@@ -12,7 +12,7 @@ nonisolated enum EmbeddedWorker {
 
     /// A worker client like the Mac's `WorkerClient.bundled`.
     static func client(parallel: Int = 1, timeout: Duration = .seconds(30)) -> WorkerClient {
-        WorkerClient(connect: { try connect() }, timeout: timeout, parallel: parallel)
+        WorkerClient(connect: { try connect() }, timeout: timeout, parallel: parallel, pause: .shared)
     }
 
     static func connect() throws -> WorkerConnection {

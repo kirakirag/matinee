@@ -5,6 +5,16 @@ import SwiftUI
 /// while the Mac is idle.
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    /// linkd, the App Intents service, quits apps it launched in the background once Siri is done with them. It can't
+    /// identify an app signed without a team, so it takes a running Matinee for one of those. Its requests are refused.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        guard let pid = event?.attributeDescriptor(forKeyword: AEKeyword(keySenderPIDAttr))?.int32Value else { return .terminateNow }
+        var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        proc_pidpath(pid, &path, UInt32(path.count))
+        return String(cString: path) == "/usr/libexec/linkd" ? .terminateCancel : .terminateNow
+    }
 }
 
 @main
@@ -77,7 +87,7 @@ struct MatineeApp: App {
             let resolver = PlaybackResolver(resolve: { id, clients, maxHeight in
                 if diagnostic { throw URLError(.notConnectedToInternet) }
                 return try await worker.resolve(id, clients: clients, maxHeight: maxHeight)
-            }, onPrefetched: { await warmer.warm($0) }, store: database)
+            }, onPrefetched: { await warmer.warm($0) }, store: database, isPaused: { BackgroundPause.shared.isActive })
             player = MPVPlayer(streamFetch: warmer.fetch).map {
                 PlaybackController(store: database, resolver: resolver, player: $0, sponsorBlock: sponsorBlock)
             }

@@ -15,23 +15,57 @@ import Foundation
 public enum SyncMerge {
     public static func merge(_ a: SyncSnapshot, _ b: SyncSnapshot) -> SyncSnapshot {
         var tombstones: [TombstoneKey: Double] = [:]
-        for t in a.tombstones + b.tombstones {
-            let key = TombstoneKey(kind: t.kind, itemId: t.itemId)
-            tombstones[key] = max(tombstones[key] ?? -.greatestFiniteMagnitude, t.deletedAt)
+        for records in [a.tombstones, b.tombstones] {
+            for t in records {
+                let key = TombstoneKey(kind: t.kind, itemId: t.itemId)
+                tombstones[key] = max(tombstones[key] ?? -.greatestFiniteMagnitude, t.deletedAt)
+            }
         }
 
-        let historyMap = mergeMap(a.history + b.history, key: \.videoId, combine: mergeHistory)
-        let channelMap = mergeMap(a.channels + b.channels, key: \.id, combine: mergeChannel)
-        let dismissalMap = mergeMap(a.dismissals + b.dismissals, key: \.videoId, combine: mergeDismissal)
-        let playlistMap = mergeMap(a.playlists + b.playlists, key: \.id, combine: mergePlaylist)
+        // Resolve one section at a time so its lookup table can be released before building the next.
+        func live<T>(_ left: [T], _ right: [T], kind: SyncKind, key: (T) -> String, timestamp: (T) -> Double,
+                     combine: (T, T) -> T) -> [T] {
+            // Device snapshots arrive sorted. Preserve that order for the final sort and index
+            // just the row positions, so duplicate IDs can still be resolved in arrival order.
+            let capacity = max(left.count, right.count)
+            var positions = Dictionary<String, Int>(minimumCapacity: capacity)
+            var rows: [T] = []
+            rows.reserveCapacity(capacity)
+            for records in [left, right] {
+                for item in records {
+                    let id = key(item)
+                    if let i = positions[id] {
+                        rows[i] = combine(rows[i], item)
+                    } else {
+                        positions[id] = rows.count
+                        rows.append(item)
+                    }
+                }
+            }
 
-        let history = filterLive(historyMap, kind: .history, timestamp: \.changedAt, tombstones: &tombstones)
+            if !tombstones.isEmpty {
+                rows.removeAll { row in
+                    let record = TombstoneKey(kind: kind, itemId: key(row))
+                    guard let deletion = tombstones[record] else { return false }
+                    guard timestamp(row) > deletion else { return true }
+                    tombstones.removeValue(forKey: record)
+                    return false
+                }
+            }
+            return rows
+        }
+
+        let history = live(a.history, b.history, kind: .history, key: { $0.videoId },
+                           timestamp: { $0.changedAt }, combine: mergeHistory)
             .sorted { $0.videoId < $1.videoId }
-        let channels = filterLive(channelMap, kind: .channel, timestamp: \.subscribedAt, tombstones: &tombstones)
+        let channels = live(a.channels, b.channels, kind: .channel, key: { $0.id },
+                            timestamp: { $0.subscribedAt }, combine: mergeChannel)
             .sorted { $0.id < $1.id }
-        let dismissals = filterLive(dismissalMap, kind: .dismissal, timestamp: \.at, tombstones: &tombstones)
+        let dismissals = live(a.dismissals, b.dismissals, kind: .dismissal, key: { $0.videoId },
+                              timestamp: { $0.at }, combine: mergeDismissal)
             .sorted { $0.videoId < $1.videoId }
-        let playlists = filterLive(playlistMap, kind: .playlist, timestamp: \.openedAt, tombstones: &tombstones)
+        let playlists = live(a.playlists, b.playlists, kind: .playlist, key: { $0.id },
+                             timestamp: { $0.openedAt }, combine: mergePlaylist)
             .sorted { $0.id < $1.id }
 
         let keptTombstones = tombstones
@@ -60,37 +94,6 @@ public enum SyncMerge {
 
     // MARK: Private helpers
 
-    private static func mergeMap<T>(_ items: [T], key: (T) -> String, combine: (T, T) -> T) -> [String: T] {
-        var out: [String: T] = [:]
-        for item in items {
-            let k = key(item)
-            if let existing = out[k] {
-                out[k] = combine(existing, item)
-            } else {
-                out[k] = item
-            }
-        }
-        return out
-    }
-
-    private static func filterLive<T>(_ map: [String: T], kind: SyncKind, timestamp: (T) -> Double,
-                                      tombstones: inout [TombstoneKey: Double]) -> [T] {
-        var kept: [T] = []
-        kept.reserveCapacity(map.count)
-        for (id, value) in map {
-            let tk = TombstoneKey(kind: kind, itemId: id)
-            if let deletedAt = tombstones[tk] {
-                if timestamp(value) > deletedAt {
-                    tombstones.removeValue(forKey: tk)
-                    kept.append(value)
-                }
-            } else {
-                kept.append(value)
-            }
-        }
-        return kept
-    }
-
     /// Picks `(winner, loser)` deterministically and commutatively.
     private static func order<T>(_ a: T, _ b: T, by isAfter: (T, T) -> Bool) -> (winner: T, loser: T) {
         isAfter(a, b) ? (a, b) : (b, a)
@@ -108,17 +111,11 @@ public enum SyncMerge {
             if x.lengthSeconds != y.lengthSeconds { return (x.lengthSeconds ?? -1) > (y.lengthSeconds ?? -1) }
             return (x.publishedAt ?? -.infinity) > (y.publishedAt ?? -.infinity)
         }
-        return SyncHistoryEntry(
-            videoId: w.videoId,
-            title: w.title,
-            channelId: w.channelId ?? l.channelId,
-            channelName: w.channelName,
-            lengthSeconds: w.lengthSeconds ?? l.lengthSeconds,
-            publishedAt: w.publishedAt ?? l.publishedAt,
-            watchedAt: w.watchedAt,
-            positionSeconds: w.positionSeconds,
-            restoredAt: w.restoredAt
-        )
+        var merged = w
+        merged.channelId = w.channelId ?? l.channelId
+        merged.lengthSeconds = w.lengthSeconds ?? l.lengthSeconds
+        merged.publishedAt = w.publishedAt ?? l.publishedAt
+        return merged
     }
 
     private static func mergeChannel(_ a: SyncChannel, _ b: SyncChannel) -> SyncChannel {
@@ -127,12 +124,9 @@ public enum SyncMerge {
             if x.name != y.name { return x.name > y.name }
             return (x.thumbnailURL ?? "") > (y.thumbnailURL ?? "")
         }
-        return SyncChannel(
-            id: w.id,
-            name: w.name,
-            thumbnailURL: w.thumbnailURL ?? l.thumbnailURL,
-            subscribedAt: w.subscribedAt
-        )
+        var merged = w
+        merged.thumbnailURL = w.thumbnailURL ?? l.thumbnailURL
+        return merged
     }
 
     private static func mergeDismissal(_ a: SyncDismissal, _ b: SyncDismissal) -> SyncDismissal {
@@ -153,13 +147,10 @@ public enum SyncMerge {
             if (x.channelName ?? "") != (y.channelName ?? "") { return (x.channelName ?? "") > (y.channelName ?? "") }
             return (x.videoCount ?? -1) > (y.videoCount ?? -1)
         }
-        return SyncPlaylist(
-            id: w.id,
-            title: w.title,
-            channelName: w.channelName ?? l.channelName,
-            videoCount: w.videoCount ?? l.videoCount,
-            openedAt: w.openedAt
-        )
+        var merged = w
+        merged.channelName = w.channelName ?? l.channelName
+        merged.videoCount = w.videoCount ?? l.videoCount
+        return merged
     }
 }
 

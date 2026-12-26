@@ -38,7 +38,7 @@ public actor StreamPrefetcher {
 
     /// Pre-resolves `videoId` if it isn't downloaded or freshly cached.
     public func prefetch(_ videoId: String) {
-        guard VideoID.isValid(videoId), active?.id != videoId else { return }
+        guard VideoID.isValid(videoId), active?.id != videoId, worker.pause?.isActive != true else { return }
         cancel()
         guard !hasLocalCopy(videoId), cache.get(videoId) == nil else { return }
         let token = UUID()
