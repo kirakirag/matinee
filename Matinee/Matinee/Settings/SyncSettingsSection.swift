@@ -10,12 +10,7 @@ struct SyncSettingsSection: View {
         Section {
             ForEach(sync.state.pairedDevices) { device in
                 HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(device.name)
-                        Text(lastSyncedText(device.lastSyncedAt))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+                    PairedDeviceLabel(device: device)
                     Spacer()
                     Button("Unpair") { sync.unpair(device) }
                 }
@@ -32,15 +27,10 @@ struct SyncSettingsSection: View {
         } header: {
             Text("Sync")
         } footer: {
-            Text(sync.note ?? "Keeps history, resume positions, subscriptions, hidden videos and recent playlists the same on your devices whenever they're on the same network or Tailscale.")
+            Text(sync.note ?? SyncController.about)
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
-    }
-
-    private func lastSyncedText(_ date: Date?) -> String {
-        guard let date else { return "Not synced yet" }
-        return "Synced " + date.formatted(.relative(presentation: .named))
     }
 }
 
@@ -50,22 +40,8 @@ private struct MacPairDeviceForm: View {
     let sync: SyncController
     let dismiss: () -> Void
 
-    @State private var selectedId: String?
-    @State private var address = ""
-    @State private var code = ""
+    @State private var entry = PairingEntry()
     @State private var enterCode = false
-    @State private var pairedAtStart: Set<String> = []
-    @State private var closing = false
-
-    private var selectedPeer: DiscoveredSyncPeer? {
-        sync.state.discoveredPeers.first { $0.id == selectedId }
-    }
-
-    private var canPair: Bool {
-        SyncCrypto.normalizePairingCode(code).count == 6 &&
-            (!address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || selectedPeer != nil) &&
-            !sync.isPairing
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -90,17 +66,17 @@ private struct MacPairDeviceForm: View {
             DisclosureGroup(isExpanded: $enterCode) {
                 VStack(alignment: .leading, spacing: 10) {
                     if !sync.state.discoveredPeers.isEmpty {
-                        Picker("Device", selection: $selectedId) {
+                        Picker("Device", selection: $entry.selectedId) {
                             ForEach(sync.state.discoveredPeers) { peer in
                                 Text(peer.name).tag(Optional(peer.id))
                             }
                             Text("Other (address below)").tag(String?.none)
                         }
                     }
-                    if selectedPeer == nil {
-                        TextField("Address", text: $address, prompt: Text("Tailscale name or address"))
+                    if entry.peer(sync) == nil {
+                        TextField("Address", text: $entry.address, prompt: Text("Tailscale name or address"))
                     }
-                    TextField("Code", text: $code, prompt: Text("Its code"))
+                    TextField("Code", text: $entry.code, prompt: Text("Its code"))
                         .font(.body.monospacedDigit())
                 }
                 .padding(.top, 6)
@@ -122,34 +98,15 @@ private struct MacPairDeviceForm: View {
                 Button(enterCode ? "Cancel" : "Done") { dismiss() }
                 if enterCode {
                     Button("Pair") {
-                        Task {
-                            if await sync.pair(peer: selectedPeer, host: address, code: code) { dismiss() }
-                        }
+                        Task { if await entry.pair(sync) { dismiss() } }
                     }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(!canPair)
+                    .disabled(!entry.canPair(sync))
                 }
             }
         }
         .padding(.vertical, 8)
-        .onAppear {
-            pairedAtStart = Set(sync.state.pairedDevices.map(\.id))
-            if sync.state.pairingCode == nil { sync.showPairingCode() }
-            if selectedId == nil {
-                selectedId = sync.state.discoveredPeers.first(where: \.acceptsPairing)?.id
-                    ?? sync.state.discoveredPeers.first?.id
-            }
-        }
-        .onDisappear {
-            closing = true
-            sync.cancelPairingCode()
-        }
-        // A code lasts 2 minutes; while the form stays open, show a fresh one.
-        .onChange(of: sync.state.pairingCode) { _, code in
-            if code == nil, !closing { sync.showPairingCode() }
-        }
-        .onChange(of: sync.state.pairedDevices.map(\.id)) { _, ids in
-            if !Set(ids).subtracting(pairedAtStart).isEmpty { dismiss() }   // paired from the other side
-        }
+        .onAppear { entry.selectNearby(sync) }
+        .modifier(PairingCodeShown(sync: sync, dismiss: dismiss))
     }
 }

@@ -136,8 +136,8 @@ struct DownloadItemProgress: Equatable, Sendable {
 
     // MARK: Actions
 
-    func save(videoId: String, title: String, channelName: String, channelId: String?,
-              lengthSeconds: Int?, maxHeight: Int? = nil) {
+    func save(_ item: PlaybackItem, maxHeight: Int? = nil) {
+        let videoId = item.videoId
         guard VideoID.isValid(videoId) else { return }
         if let state = state(for: videoId) {
             switch state {
@@ -153,13 +153,12 @@ struct DownloadItemProgress: Equatable, Sendable {
             }
         }
 
-        let item = Download(videoId: videoId, title: title, channelName: channelName, channelId: channelId,
-                            lengthSeconds: lengthSeconds, state: .queued, bytes: nil, addedAt: .now)
+        let item = Download(item)
         items.insert(item, at: 0)
-        jobs[videoId] = Job(videoId: videoId, maxHeight: maxHeight ?? Self.defaultMaxHeight(), expire: .distantPast)
+        jobs[videoId] = Job(videoId: videoId, maxHeight: maxHeight ?? PlaybackItem.defaultMaxHeight, expire: .distantPast)
         persistRow(item)
         saveState()
-        showNotice("Saving “\(title.isEmpty ? videoId : title)” for offline")
+        showNotice("Saving “\(item.shownTitle)” for offline")
         startNext()
     }
 
@@ -168,7 +167,7 @@ struct DownloadItemProgress: Equatable, Sendable {
               !isPaused(videoId) else { return }
         pausedIds.insert(videoId)
         processing.removeValue(forKey: videoId)?.cancel()
-        jobs[videoId, default: Job(videoId: videoId, maxHeight: Self.defaultMaxHeight(), expire: .distantPast)].paused = true
+        jobs[videoId, default: Job(videoId: videoId, maxHeight: PlaybackItem.defaultMaxHeight, expire: .distantPast)].paused = true
         for part in Part.allCases {
             let key = taskKey(videoId, part)
             guard let task = activeTasks.removeValue(forKey: key) else { continue }
@@ -198,7 +197,7 @@ struct DownloadItemProgress: Equatable, Sendable {
 
     func retry(_ videoId: String, maxHeight: Int? = nil) {
         guard case .failed = state(for: videoId) else { return }
-        let quality = maxHeight ?? jobs[videoId]?.maxHeight ?? Self.defaultMaxHeight()
+        let quality = maxHeight ?? jobs[videoId]?.maxHeight ?? PlaybackItem.defaultMaxHeight
         removePartFiles(videoId)
         jobs[videoId] = Job(videoId: videoId, maxHeight: quality, expire: .distantPast)
         update(videoId) { $0.state = .queued }
@@ -262,7 +261,7 @@ struct DownloadItemProgress: Equatable, Sendable {
         // Resume data embeds the old signed URL. Never combine it or a completed part with a fresh resolution.
         cancelWork(videoId)
         removePartFiles(videoId)
-        let height = jobs[videoId]?.maxHeight ?? Self.defaultMaxHeight()
+        let height = jobs[videoId]?.maxHeight ?? PlaybackItem.defaultMaxHeight
         jobs[videoId] = Job(videoId: videoId, maxHeight: height, expire: .distantPast)
         processing[videoId] = Task {
             do {
@@ -585,11 +584,6 @@ struct DownloadItemProgress: Equatable, Sendable {
 
     private func resumeFileURL(_ videoId: String, _ part: Part) -> URL {
         directory.appending(path: "\(videoId).\(part.rawValue).resume")
-    }
-
-    private static func defaultMaxHeight() -> Int? {
-        let h = UserDefaults.standard.integer(forKey: "defaultQuality")
-        return h > 0 ? h : nil
     }
 
     /// URLSession retains its delegate, so keep the reference back to the manager weak.

@@ -16,12 +16,6 @@ public struct SyncTombstone: Codable, Sendable, Equatable, Hashable {
     public let kind: SyncKind
     public let itemId: String
     public let deletedAt: Double
-
-    public init(kind: SyncKind, itemId: String, deletedAt: Double) {
-        self.kind = kind
-        self.itemId = itemId
-        self.deletedAt = deletedAt
-    }
 }
 
 public struct SyncChannel: Codable, Sendable, Equatable {
@@ -29,13 +23,6 @@ public struct SyncChannel: Codable, Sendable, Equatable {
     public var name: String
     public var thumbnailURL: String?
     public var subscribedAt: Double
-
-    public init(id: String, name: String, thumbnailURL: String?, subscribedAt: Double) {
-        self.id = id
-        self.name = name
-        self.thumbnailURL = thumbnailURL
-        self.subscribedAt = subscribedAt
-    }
 }
 
 public struct SyncHistoryEntry: Codable, Sendable, Equatable {
@@ -51,20 +38,6 @@ public struct SyncHistoryEntry: Codable, Sendable, Equatable {
     public var restoredAt: Double?
 
     var changedAt: Double { restoredAt ?? watchedAt }
-
-    public init(videoId: String, title: String, channelId: String?, channelName: String,
-                lengthSeconds: Int?, publishedAt: Double?, watchedAt: Double, positionSeconds: Double,
-                restoredAt: Double? = nil) {
-        self.videoId = videoId
-        self.title = title
-        self.channelId = channelId
-        self.channelName = channelName
-        self.lengthSeconds = lengthSeconds
-        self.publishedAt = publishedAt
-        self.watchedAt = watchedAt
-        self.positionSeconds = positionSeconds
-        self.restoredAt = restoredAt
-    }
 }
 
 public struct SyncDismissal: Codable, Sendable, Equatable {
@@ -73,14 +46,6 @@ public struct SyncDismissal: Codable, Sendable, Equatable {
     public var channelId: String?
     public var hidesChannel: Bool
     public var at: Double
-
-    public init(videoId: String, title: String, channelId: String?, hidesChannel: Bool, at: Double) {
-        self.videoId = videoId
-        self.title = title
-        self.channelId = channelId
-        self.hidesChannel = hidesChannel
-        self.at = at
-    }
 }
 
 public struct SyncPlaylist: Codable, Sendable, Equatable {
@@ -89,14 +54,6 @@ public struct SyncPlaylist: Codable, Sendable, Equatable {
     public var channelName: String?
     public var videoCount: Int?
     public var openedAt: Double
-
-    public init(id: String, title: String, channelName: String?, videoCount: Int?, openedAt: Double) {
-        self.id = id
-        self.title = title
-        self.channelName = channelName
-        self.videoCount = videoCount
-        self.openedAt = openedAt
-    }
 }
 
 /// Complete portable sync state: used both over TLS-PSK and in exported `.matinee` files.
@@ -107,34 +64,14 @@ public struct SyncSnapshot: Codable, Sendable, Equatable {
     public static let maxFileBytes = 16 * 1024 * 1024
     public static let maxItemsPerSection = 100_000
 
-    public let version: Int
-    public let exportedAt: Double
-    public let sourceDeviceName: String?
-    public let history: [SyncHistoryEntry]
-    public let channels: [SyncChannel]
-    public let dismissals: [SyncDismissal]
-    public let playlists: [SyncPlaylist]
-    public let tombstones: [SyncTombstone]
-
-    public init(
-        version: Int = Self.currentVersion,
-        exportedAt: Double = Date.now.timeIntervalSince1970,
-        sourceDeviceName: String? = nil,
-        history: [SyncHistoryEntry] = [],
-        channels: [SyncChannel] = [],
-        dismissals: [SyncDismissal] = [],
-        playlists: [SyncPlaylist] = [],
-        tombstones: [SyncTombstone] = []
-    ) {
-        self.version = version
-        self.exportedAt = exportedAt
-        self.sourceDeviceName = sourceDeviceName
-        self.history = history
-        self.channels = channels
-        self.dismissals = dismissals
-        self.playlists = playlists
-        self.tombstones = tombstones
-    }
+    public var version: Int = Self.currentVersion
+    public var exportedAt: Double = Date.now.timeIntervalSince1970
+    public var sourceDeviceName: String?
+    public var history: [SyncHistoryEntry] = []
+    public var channels: [SyncChannel] = []
+    public var dismissals: [SyncDismissal] = []
+    public var playlists: [SyncPlaylist] = []
+    public var tombstones: [SyncTombstone] = []
 
     public func encode() throws -> Data {
         let encoder = JSONEncoder()
@@ -246,13 +183,6 @@ public struct SyncImportPreview: Sendable, Equatable, Identifiable {
     public let snapshot: SyncSnapshot
     public let changes: SyncChangeSummary
 
-    public init(sourceDeviceName: String?, exportedAt: Date, snapshot: SyncSnapshot, changes: SyncChangeSummary) {
-        self.sourceDeviceName = sourceDeviceName
-        self.exportedAt = exportedAt
-        self.snapshot = snapshot
-        self.changes = changes
-    }
-
     /// Preview only. Confirmation must merge the original input with the latest local state.
     public static func load(from url: URL, store: Store) throws -> Self {
         let access = url.startAccessingSecurityScopedResource()
@@ -296,23 +226,13 @@ public enum SyncFormatError: LocalizedError, Equatable {
 
 /// Counts how many records changed during a merge (excluding `exportedAt`).
 public struct SyncChangeSummary: Sendable, Equatable {
-    public let history: Int
-    public let channels: Int
-    public let dismissals: Int
-    public let playlists: Int
-    public let tombstones: Int
+    public var history: Int = 0
+    public var channels: Int = 0
+    public var dismissals: Int = 0
+    public var playlists: Int = 0
+    public var tombstones: Int = 0
     /// The subset of changed records actually removed from this device.
-    public let removals: Int
-
-    public init(history: Int = 0, channels: Int = 0, dismissals: Int = 0, playlists: Int = 0, tombstones: Int = 0,
-                removals: Int = 0) {
-        self.history = history
-        self.channels = channels
-        self.dismissals = dismissals
-        self.playlists = playlists
-        self.tombstones = tombstones
-        self.removals = removals
-    }
+    public var removals: Int = 0
 
     public var total: Int { history + channels + dismissals + playlists }
     public var isEmpty: Bool { history == 0 && channels == 0 && dismissals == 0 && playlists == 0 && tombstones == 0 }

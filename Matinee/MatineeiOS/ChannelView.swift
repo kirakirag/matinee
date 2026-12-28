@@ -1,28 +1,10 @@
 import MatineeKit
 import SwiftUI
 
-private extension ChannelModel {
-    var queueItems: [PlayerController.Item] {
-        videoRows.map { row in
-            .init(
-                videoId: row.video.videoId,
-                title: row.video.title,
-                channelName: row.video.channelName,
-                channelId: row.video.channelId,
-                lengthSeconds: nil,
-                publishedAt: row.video.publishedAt,
-                displayTitle: row.title,
-                thumbnailURL: row.thumbnail
-            )
-        }
-    }
-}
-
 struct ChannelRouteView: View {
     @Environment(AppState.self) private var app
     let ref: ChannelRef
     let name: String?
-    var avatarURL: URL? = nil
     let onOpenPlaylist: (String, String?) -> Void
 
     @State private var model: ChannelModel?
@@ -38,19 +20,8 @@ struct ChannelRouteView: View {
         }
         .task {
             if model == nil {
-                let resolvedAvatar = avatarURL ?? {
-                    if case .id(let id) = ref { return ChannelAvatars.shared.urls[id] }
-                    return nil
-                }()
-                let m = ChannelModel(
-                    store: app.store,
-                    worker: app.worker,
-                    dearrow: app.dearrow,
-                    ref: ref,
-                    name: name,
-                    avatarURL: resolvedAvatar
-                )
-                model = m
+                let avatar: URL? = if case .id(let id) = ref { ChannelAvatars.shared.urls[id] } else { nil }
+                model = ChannelModel(store: app.store, worker: app.worker, dearrow: app.dearrow, ref: ref, name: name, avatarURL: avatar)
             }
             model?.load()
         }
@@ -79,46 +50,17 @@ struct ChannelView: View {
             } else {
                 Section("Latest videos") {
                     if model.isLoadingVideos && model.videoRows.isEmpty {
-                        HStack {
-                            Spacer()
-                            ProgressView()
-                            Spacer()
-                        }
-                        .listRowSeparator(.hidden)
+                        LoadingRow()
                     } else if let error = model.videosError, model.videoRows.isEmpty {
                         Text(error)
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(Array(model.videoRows.enumerated()), id: \.element.id) { index, row in
-                            Button {
-                                app.player.open(model.queueItems, start: index, title: model.name)
-                            } label: {
-                                VideoRowView(
-                                    videoId: row.video.videoId,
-                                    title: row.title,
-                                    channelName: nil,
-                                    channelId: row.video.channelId,
-                                    thumbnailURL: row.thumbnail,
-                                    publishedAt: row.video.publishedAt,
-                                    progress: row.progress
-                                )
+                            VideoButton(item: row.item, play: { app.player.open(model.videoRows.map(\.item), start: index, title: model.name) }) {
+                                VideoRowView(item: row.item, showsChannel: false, date: row.video.publishedAt, progress: row.progress)
                             }
-                            .buttonStyle(PrefetchButtonStyle { app.prefetch(row.video.videoId) })
-                            .contextMenu {
-                                Button {
-                                    app.downloads.save(videoId: row.video.videoId, title: row.video.title,
-                                                       channelName: row.video.channelName, channelId: row.video.channelId,
-                                                       lengthSeconds: nil)
-                                } label: {
-                                    Label("Download", systemImage: "arrow.down.circle")
-                                }
-                                if let url = YouTubeURL.watchURL(videoId: row.video.videoId) {
-                                    ShareLink(item: url) {
-                                        Label("Share Link", systemImage: "square.and.arrow.up")
-                                    }
-                                }
-                            }
+                            .contextMenu { VideoMenu(app: app, item: row.item) }
                         }
 
                         if let uploadsId = model.uploadsPlaylistId, !model.videoRows.isEmpty {
@@ -172,12 +114,7 @@ struct ChannelView: View {
                         }
 
                         if model.isLoadingPlaylists {
-                            HStack {
-                                Spacer()
-                                ProgressView()
-                                Spacer()
-                            }
-                            .listRowSeparator(.hidden)
+                            LoadingRow()
                         } else if let error = model.playlistsError {
                             Text(error)
                                 .font(.subheadline)

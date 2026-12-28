@@ -37,13 +37,7 @@ private struct SyncPage: View {
         List {
             Section {
                 ForEach(sync.state.pairedDevices) { device in
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(device.name)
-                        Text(lastSyncedText(device.lastSyncedAt))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .swipeActions(edge: .trailing) {
+                    PairedDeviceLabel(device: device).swipeActions(edge: .trailing) {
                         Button("Unpair", role: .destructive) { sync.unpair(device) }
                     }
                 }
@@ -52,11 +46,7 @@ private struct SyncPage: View {
                     showAddDevice = true
                 }
             } footer: {
-                if let note = sync.note {
-                    Text(note)
-                } else {
-                    Text("Keeps history, resume positions, subscriptions, hidden videos and recent playlists the same on your devices whenever they're on the same network or Tailscale.")
-                }
+                Text(sync.note ?? SyncController.about)
             }
         }
         .navigationTitle("Sync")
@@ -65,11 +55,6 @@ private struct SyncPage: View {
             AddDeviceSheet(sync: sync)
                 .modifier(SyncFileAlerts())
         }
-    }
-
-    private func lastSyncedText(_ date: Date?) -> String {
-        guard let date else { return "Not synced yet" }
-        return "Synced " + date.formatted(.relative(presentation: .named))
     }
 }
 
@@ -82,8 +67,6 @@ private struct AddDeviceSheet: View {
 
     private enum Mode: Hashable { case scan, myCode }
     @State private var mode: Mode = AddDeviceSheet.canScan ? .scan : .myCode
-    @State private var pairedAtStart: Set<String> = []
-    @State private var closing = false
     @State private var scanned: SyncInvite?
 
     static var canScan: Bool { DataScannerViewController.isSupported && DataScannerViewController.isAvailable }
@@ -164,22 +147,7 @@ private struct AddDeviceSheet: View {
                     Button("Cancel") { dismiss() }
                 }
             }
-            .onAppear {
-                closing = false
-                pairedAtStart = Set(sync.state.pairedDevices.map(\.id))
-                if sync.state.pairingCode == nil { sync.showPairingCode() }
-            }
-            .onDisappear {
-                closing = true
-                sync.cancelPairingCode()
-            }
-            // A code lasts 2 minutes; while the sheet stays open, show a fresh one.
-            .onChange(of: sync.state.pairingCode) { _, code in
-                if code == nil, !closing { sync.showPairingCode() }
-            }
-            .onChange(of: sync.state.pairedDevices.map(\.id)) { _, ids in
-                if !Set(ids).subtracting(pairedAtStart).isEmpty { dismiss() }   // paired from the other side
-            }
+            .modifier(PairingCodeShown(sync: sync) { dismiss() })
         }
     }
 }
@@ -219,45 +187,33 @@ private struct EnterCodeForm: View {
     let sync: SyncController
     let onPaired: () -> Void
 
-    @State private var selectedId: String?
-    @State private var address = ""
-    @State private var code = ""
-
-    private var selectedPeer: DiscoveredSyncPeer? {
-        sync.state.discoveredPeers.first { $0.id == selectedId }
-    }
-
-    private var canPair: Bool {
-        SyncCrypto.normalizePairingCode(code).count == 6 &&
-            (!address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || selectedPeer != nil) &&
-            !sync.isPairing
-    }
+    @State private var entry = PairingEntry()
 
     var body: some View {
         Form {
             Section("Device") {
                 ForEach(sync.state.discoveredPeers) { peer in
                     Button {
-                        selectedId = peer.id
-                        address = ""
+                        entry.selectedId = peer.id
+                        entry.address = ""
                     } label: {
                         HStack {
                             Text(peer.name).foregroundStyle(.primary)
                             Spacer()
-                            if selectedId == peer.id {
+                            if entry.selectedId == peer.id {
                                 Image(systemName: "checkmark").foregroundStyle(.tint)
                             }
                         }
                     }
                 }
-                TextField("Or its Tailscale name or address", text: $address)
+                TextField("Or its Tailscale name or address", text: $entry.address)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
-                    .onChange(of: address) { if !address.isEmpty { selectedId = nil } }
+                    .onChange(of: entry.address) { if !entry.address.isEmpty { entry.selectedId = nil } }
             }
             Section("Its code") {
-                TextField("123 456", text: $code)
+                TextField("123 456", text: $entry.code)
                     .keyboardType(.numberPad)
                     .font(.body.monospacedDigit())
             }
@@ -269,16 +225,11 @@ private struct EnterCodeForm: View {
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
                 Button("Pair") {
-                    Task { if await sync.pair(peer: selectedPeer, host: address, code: code) { onPaired() } }
+                    Task { if await entry.pair(sync) { onPaired() } }
                 }
-                .disabled(!canPair)
+                .disabled(!entry.canPair(sync))
             }
         }
-        .onAppear {
-            if selectedId == nil {
-                selectedId = sync.state.discoveredPeers.first(where: \.acceptsPairing)?.id
-                    ?? sync.state.discoveredPeers.first?.id
-            }
-        }
+        .onAppear { entry.selectNearby(sync) }
     }
 }

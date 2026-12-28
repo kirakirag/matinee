@@ -5,23 +5,10 @@ import Observation
 import os
 
 /// Window-level playback state: which video is current, the phase it is in, and its history position.
-@MainActor @Observable final class PlaybackController {
+@MainActor @Observable final class PlaybackController: PlaylistPlayer {
     enum Phase: Equatable { case idle, resolving, waiting(seconds: Int), loading, playing, failed(PlaybackFailure) }
 
-    struct Item: Equatable {
-        let videoId: String
-        /// Empty for a pasted link until the resolve fills it in, with the channel and length.
-        var title: String
-        var channelName: String
-        var channelId: String?
-        var lengthSeconds: Int?
-        let publishedAt: Date?
-        /// What the list showed (e.g. DeArrow's), for the player and banner only; history keeps `title`.
-        var displayTitle: String? = nil
-        var thumbnailURL: URL? = nil
-        /// Where to start (a pasted link's `t=`), instead of the history's resume position.
-        var startAt: Double? = nil
-    }
+    typealias Item = PlaybackItem
 
     @ObservationIgnored private let store: Store
     @ObservationIgnored private let resolver: PlaybackResolver
@@ -87,13 +74,7 @@ import os
     @ObservationIgnored private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Matinee", category: "playback")
 
     private(set) var item: Item?
-    @ObservationIgnored private var queue: PlayQueue<Item>?
-    /// Bumped by every `open`, so a page that started an earlier queue can't extend the current one.
-    @ObservationIgnored private var queueToken = 0
-    /// Position in the queue and its length, nil without one.
-    private(set) var queueInfo: (position: Int, count: Int)?
-    /// The playlist the queue came from, shown beside "n of N".
-    private(set) var queueTitle: String?
+    private(set) var queue = OpenQueue()
     /// Set by the Navigator: opens the current video's channel page.
     /// AirPods, media keys and Control Center.
     @ObservationIgnored private var nowPlaying: NowPlaying?
@@ -262,61 +243,31 @@ import os
     /// Opens one video and clears any queue.
     func open(_ item: Item) {
         isMini = false
-        queueToken += 1
-        queue = nil
-        queueInfo = nil
-        queueTitle = nil
+        queue.clear()
         start(item)
-        onSingleOpen?(item, queueToken)
+        onSingleOpen?(item, queue.token)
     }
 
     /// Opens `items[start]` and queues the rest, so next/previous and end of file move through them.
     /// Returns a token for `appendToQueue`, valid until the next `open`.
     @discardableResult func open(_ items: [Item], start: Int, title: String? = nil) -> Int {
-        queueToken += 1
-        let queue = PlayQueue(items, start: start)
-        guard let first = queue.current else { return queueToken }
+        guard let first = queue.open(items, start: start, title: title) else { return queue.token }
         isMini = false
-        self.queue = queue
-        queueTitle = title
-        publishQueue()
         self.start(first)
-        return queueToken
+        return queue.token
     }
 
-    /// Adds items to the end of the queue `token` came from; ignored once another video or queue was opened.
-    func appendToQueue(_ items: [Item], token: Int) {
-        guard token == queueToken, var q = queue, !items.isEmpty else { return }
-        q.append(contentsOf: items)
-        queue = q
-        publishQueue()
-    }
+    func appendToQueue(_ items: [Item], token: Int) { queue.append(items, token: token) }
+    func isCurrentQueue(_ token: Int) -> Bool { queue.isCurrent(token) }
 
     /// Makes `items` the queue around the video playing now, without restarting it. Only while nothing else was
     /// opened since the single open `token` came from, and the video is still `items[index]`.
     /// Returns a token for `appendToQueue`, or nil when it no longer applies.
     func adoptQueue(_ items: [Item], at index: Int, title: String, token: Int) -> Int? {
-        guard token == queueToken, queue == nil, items.indices.contains(index),
+        guard token == queue.token, !queue.isOpen, items.indices.contains(index),
               item?.videoId == items[index].videoId else { return nil }
-        queueToken += 1
-        queue = PlayQueue(items, start: index)
-        queueTitle = title
-        publishQueue()
-        return queueToken
-    }
-
-    /// True while the queue `token` came from is still the player's, so its source should keep loading.
-    func isCurrentQueue(_ token: Int) -> Bool { token == queueToken && queue != nil }
-
-    private func publishQueue() {
-        queueInfo = queue.map { (position: $0.position, count: $0.count) }
-    }
-
-    private func advance(_ move: (inout PlayQueue<Item>) -> Item?) {
-        guard var q = queue, let next = move(&q) else { return }
-        queue = q
-        publishQueue()
-        start(next)
+        _ = queue.open(items, start: index, title: title)
+        return queue.token
     }
 
     private func start(_ item: Item) {
@@ -328,7 +279,7 @@ import os
         let token = session.begin()
         self.item = item
         retriedRefused = false
-        maxHeight = Self.defaultMaxHeight
+        maxHeight = Item.defaultMaxHeight
         qualities = []
         currentHeight = nil
         menuIndex = nil
@@ -435,8 +386,8 @@ import os
         case .stop: dismiss()
         case .fullscreen: NSApp.keyWindow?.toggleFullScreen(nil)
         case .next:
-            if queue == nil { playUpNext() } else { advance { $0.next() } }
-        case .previous: advance { $0.previous() }
+            if !queue.isOpen { playUpNext() } else if let next = queue.next() { start(next) }
+        case .previous: if let previous = queue.previous() { start(previous) }
         case .openChannel:
             if let item, let id = item.channelId, ChannelID.isValid(id) { onOpenChannel?(.id(id), item.channelName) }
         case .quality:
@@ -623,7 +574,7 @@ import os
     /// Starts resolving a video the user may open next.
     func prefetch(_ videoId: String) {
         let resolver = resolver
-        let maxHeight = Self.defaultMaxHeight
+        let maxHeight = Item.defaultMaxHeight
         Task { await resolver.prefetch(videoId, maxHeight: maxHeight) }
     }
 
@@ -641,25 +592,16 @@ import os
     func saveHistory() {
         guard let item, started else { return }
         lastSave = .now
-        let entry = HistoryEntry(videoId: item.videoId, title: item.title, channelId: item.channelId, channelName: item.channelName,
-                                 lengthSeconds: item.lengthSeconds ?? duration.map { Int($0) }, publishedAt: item.publishedAt, watchedAt: .now, positionSeconds: position)
-        do { try store.recordPlayback(entry) } catch { logger.error("history save failed: \(error.localizedDescription, privacy: .private)") }
+        do { try store.recordPlayback(item.watched(to: position, of: duration)) } catch { logger.error("history save failed: \(error.localizedDescription, privacy: .private)") }
     }
 
     /// Leaving the current video (another one, closing, quitting, its end): tells `onWatched` if it was watched to the end.
     private func reportIfWatched() {
-        guard let item, started,
-              DownloadCache.isFinished(position: position, length: item.lengthSeconds ?? duration.map { Int($0) }) else { return }
+        guard let item, started, item.watched(to: position, of: duration).isFinished else { return }
         onWatched?(item.videoId)
     }
 
     // MARK: Opening
-
-    /// Settings' "Default quality": 0 is Best.
-    private static var defaultMaxHeight: Int? {
-        let h = UserDefaults.standard.integer(forKey: "defaultQuality")
-        return h > 0 ? h : nil
-    }
 
     /// `start` overrides the item's `startAt` and the history's resume position (a quality change reloads where it was).
     private func run(_ item: Item, _ token: Int, start: Double? = nil) async {
@@ -673,7 +615,7 @@ import os
         }
         if let file, !streamSaved {
             // A saved download plays without resolving, so it works offline; SponsorBlock falls back to stored segments.
-            let at = start ?? item.startAt ?? resumePosition(for: item)
+            let at = start ?? item.startAt ?? item.resumePosition(try? store.historyEntry(videoId: item.videoId))
             position = at
             playingSaved = true
             currentHeight = savedHeight
@@ -705,7 +647,7 @@ import os
                 phase = .failed(.other("Unexpected stream address."))
                 return
             }
-            let start = start ?? item.startAt ?? resumePosition(for: item)
+            let start = start ?? item.startAt ?? item.resumePosition(try? store.historyEntry(videoId: item.videoId))
             position = start
             qualities = resolved.qualities
             currentHeight = resolved.height > 0 ? resolved.height : nil
@@ -772,13 +714,6 @@ import os
         current.lengthSeconds = r.duration.map { Int($0) }
         item = current
         if duration == nil { duration = r.duration }
-    }
-
-    /// Resumes past 10 s, unless the video was nearly over.
-    private func resumePosition(for item: Item) -> Double {
-        guard let entry = try? store.historyEntry(videoId: item.videoId), entry.positionSeconds > 10 else { return 0 }
-        if let length = item.lengthSeconds ?? entry.lengthSeconds, entry.positionSeconds >= Double(length) - 15 { return 0 }
-        return entry.positionSeconds
     }
 
     // MARK: Player events
@@ -916,8 +851,7 @@ import os
     /// Plays a suggestion on its own (it gets its own Up next); without one given, the first.
     func playUpNext(_ entry: ListedEntry? = nil) {
         guard Self.upNextEnabled, let e = entry ?? upNext.first else { return }
-        open(Item(videoId: e.id, title: e.title, channelName: e.channel ?? "", channelId: e.channelId,
-                  lengthSeconds: e.duration, publishedAt: nil))
+        open(e.item)
     }
 
     /// Shows or hides a comment's replies; the first time, fetches the first ten.
@@ -998,7 +932,7 @@ import os
     }
 
     private var hasNext: Bool {
-        queue.map { $0.position + 1 < $0.count } ?? (Self.upNextEnabled && !upNext.isEmpty)
+        queue.isOpen ? queue.hasNext : Self.upNextEnabled && !upNext.isEmpty
     }
 
     /// Nod plays or pauses, shake goes to the next video, a held tilt seeks and repeats, faster the longer it's held.
@@ -1026,7 +960,7 @@ import os
         case .gesture(.shake, let features):
             if skipNoticeShown { return act(.undoSkip) }
             guard let from = item, hasNext else { return }
-            let inQueue = queue != nil
+            let inQueue = queue.isOpen
             act(.next)
             remember(GestureAction(effect: .next(from: from, inQueue: inQueue), learnt: features.map { (.shake, $0) }))
             showNotice("Shake: next video · ⌘Z to undo")
@@ -1074,8 +1008,8 @@ import os
         case .pause: player.perform(.togglePause)
         case .seek(let from): seek(to: from)
         case .next(var from, let inQueue):
-            if inQueue, queue != nil {
-                advance { $0.previous() }
+            if inQueue, queue.isOpen {
+                if let previous = queue.previous() { start(previous) }
             } else {
                 from.startAt = nil   // resume where it was left
                 open(from)
@@ -1141,10 +1075,7 @@ import os
         // the panel opens.
         if Self.commentsEnabled { loadCommentsIfNeeded() }
         if Self.upNextEnabled { loadUpNextIfNeeded() }
-        if let queue, queue.position + 1 < queue.count {
-            var upcoming = queue
-            if let next = upcoming.next() { prefetch(next.videoId) }
-        }
+        if let next = queue.upcoming { prefetch(next.videoId) }
         let total = Int((ContinuousClock.now - openedAt) / .milliseconds(1))
         let line = "PLAYTIMING open→firstFrame=\(total) resolve=\(resolveMs) cached=\(cached)"
         logger.info("\(line, privacy: .public)")
@@ -1153,15 +1084,14 @@ import os
 
     /// End of file: only a real end of the file now playing advances the queue; a dropped stream shows an error.
     private func endOfFile() {
-        let hasNext = queue.map { $0.position + 1 < $0.count } ?? false
         switch PlaybackEnd.decide(isPlaying: phase == .playing, fileLoaded: fileLoaded, position: position, duration: duration,
-                                  streamFailure: player.streamFailure, hasNext: hasNext) {
+                                  streamFailure: player.streamFailure, hasNext: queue.hasNext) {
         case .ignore: break
         case .stay:
             saveHistory()
             reportIfWatched()
             leaveFullscreen()
-        case .advance: advance { $0.next() }   // start() saves the history
+        case .advance: if let next = queue.next() { start(next) }   // start() saves the history
         case .failed(let message):
             saveHistory()
             player.stop()

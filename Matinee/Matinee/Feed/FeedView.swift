@@ -3,13 +3,11 @@ import SwiftUI
 
 struct FeedView: View {
     let model: FeedModel
-    @Environment(Navigator.self) private var nav
-    @Environment(PlaybackController.self) private var player: PlaybackController?
-    @Environment(DownloadManager.self) private var downloads: DownloadManager?
-    @Environment(Subscriptions.self) private var subscriptions: Subscriptions?
+    private var actions = VideoActions()
+    private var nav: Navigator { actions.nav }
+    private var player: PlaybackController? { actions.player }
+    private var subscriptions: Subscriptions? { actions.subscriptions }
 
-    @AppStorage("dearrowTitles") private var dearrowTitles = true
-    @AppStorage("dearrowThumbnails") private var dearrowThumbnails = true
     @State private var query = ""
     @State private var showFilter = false
     @State private var selection: String?
@@ -51,11 +49,11 @@ struct FeedView: View {
                 ChannelsList(subscriptions: subscriptions, query: query, focusRequest: listFocus)
             } else {
                 TableList(items: shown, selection: $selection, rowHeight: 78, focusRequest: listFocus,
-                          onActivate: { open($0) }, onDwell: { player?.prefetch($0.id) }, onKey: { $1 == "s" ? save($0) : channelKey($0.video.channelId, $0.video.channelName, $1) },
+                          onActivate: { player?.open($0.item) }, onDwell: { player?.prefetch($0.id) }, onKey: { actions.key($0.item, $1) },
                           thumbnailAhead: { $0.thumbnail ?? Thumbnail.frameURL($0.id) },
-                          contextMenu: [("Copy Link", { nav.copy(YouTubeURL.watchURL(videoId: $0.video.videoId)) }),
-                                        ("Save for Offline", { _ = save($0) })]) { row in
-                    FeedRowView(row: row)
+                          contextMenu: [("Copy Link", { actions.copyLink($0.id) }),
+                                        ("Save for Offline", { actions.save($0.item) })]) { row in
+                    VideoRow(item: row.item, progress: row.progress) { RowNote(row.video.publishedAt) }
                 }
                 if let failed = model.lastResult?.failed, !failed.isEmpty {
                     Text("\(failed.count) channels didn't refresh")
@@ -77,20 +75,17 @@ struct FeedView: View {
         }
         .onChange(of: showChannels) { listFocus += 1 }
         // Tab switches Videos and Channels, from the list or the filter field.
-        .background {
-            Button("") { showChannels.toggle() }.keyboardShortcut(.tab, modifiers: []).opacity(0).allowsHitTesting(false)
-        }
+        .shortcut(.tab) { showChannels.toggle() }
         .onChange(of: nav.copyRequest) {
             guard !showChannels, nav.section == .subscriptions, nav.paths[.subscriptions]?.isEmpty ?? true,
                   let row = shown.first(where: { $0.id == selection }) else { return }
-            nav.copy(YouTubeURL.watchURL(videoId: row.video.videoId))
+            actions.copyLink(row.id)
         }
         .onChange(of: nav.refreshRequest) {
             guard nav.section == .subscriptions else { return }
             Task { await model.refresh() }
         }
-        .onChange(of: dearrowTitles) { model.rebuild() }
-        .onChange(of: dearrowThumbnails) { model.rebuild() }
+        .onDeArrowChange { model.rebuild() }
         .onAppear { listFocus += 1; filter() }
         .task { await model.load() }
     }
@@ -100,51 +95,9 @@ struct FeedView: View {
         shown = q.isEmpty ? model.rows : model.rows.filter { q.matches($0.title, $0.video.channelName) }
     }
 
-    private func open(_ row: FeedRow) {
-        let v = row.video
-        player?.open(.init(videoId: v.videoId, title: v.title, channelName: v.channelName, channelId: v.channelId,
-                           lengthSeconds: nil, publishedAt: v.publishedAt, displayTitle: row.title, thumbnailURL: row.thumbnail))
-    }
-
-    private func save(_ row: FeedRow) -> Bool {
-        let v = row.video
-        downloads?.save(videoId: v.videoId, title: v.title, channelName: v.channelName, channelId: v.channelId, lengthSeconds: nil)
-        return downloads != nil
-    }
-
-    /// `c` opens the video's channel, `d` subscribes to it or unsubscribes.
-    private func channelKey(_ id: String?, _ name: String, _ key: Character) -> Bool {
-        if key == "d", let subscriptions { subscriptions.toggle(id, name: name); return true }
-        guard key == "c", let id, ChannelID.isValid(id) else { return false }
-        nav.push(.channel(.id(id), name: name))
-        return true
-    }
-
     private func closeFilter() {
         query = ""
         showFilter = false
         listFocus += 1
-    }
-}
-
-private struct FeedRowView: View {
-    let row: FeedRow
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Thumbnail(videoId: row.video.videoId, url: row.thumbnail, channelId: row.video.channelId).frame(width: 120)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(row.title).font(.body.weight(.medium)).lineLimit(2)
-                Text(row.video.channelName).foregroundStyle(.secondary).lineLimit(1)
-                Text(row.video.publishedAt, format: .relative(presentation: .named))
-                    .font(.caption).foregroundStyle(.tertiary)
-                if let progress = row.progress {
-                    ProgressView(value: progress)
-                        .progressViewStyle(.linear).controlSize(.small).frame(maxWidth: 160)
-                }
-            }
-        }
-        .padding(.vertical, 3)
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

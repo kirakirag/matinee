@@ -98,11 +98,6 @@ public enum DownloadCache {
         public let videoId: String
         public let bytes: Int64
         public let lastUsed: Date
-        public init(videoId: String, bytes: Int64, lastUsed: Date) {
-            self.videoId = videoId
-            self.bytes = bytes
-            self.lastUsed = lastUsed
-        }
     }
 
     /// The downloads to delete, least recently used first, until the rest fit in `limitGB` (0: none). `keep` (the one

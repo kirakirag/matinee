@@ -63,7 +63,7 @@ final class Navigator {
     func open(_ link: PastedLink) {
         switch link {
         case .video(let id, let start):
-            player?.open(.init(videoId: id, title: "", channelName: "", channelId: nil, lengthSeconds: nil, publishedAt: nil, startAt: start))
+            player?.open(PlaybackItem(videoId: id, startAt: start))
         case .channel(let ref): push(.channel(ref, name: nil))
         case .playlist(let id): push(.playlist(id: id, title: nil))
         }

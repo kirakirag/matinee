@@ -16,12 +16,6 @@ public struct GestureExample: Codable, Equatable, Sendable {
     public var label: GestureLabel
     public var features: [Double]
     public var source: Source
-
-    public init(label: GestureLabel, features: [Double], source: Source) {
-        self.label = label
-        self.features = features
-        self.source = source
-    }
 }
 
 /// Everything learnt about one person's head gestures. Behavioural data: it is stored only sealed
@@ -76,21 +70,14 @@ public struct GestureProfile: Codable, Equatable, Sendable {
     }
 
     /// A tilt's seek was taken back: that side needs a deeper tilt from now on.
-    public mutating func tiltUndone(left: Bool) {
-        if left {
-            tiltFactorLeft = min(tiltFactorLeft * Self.tiltFactorStep, Self.tiltFactorMax)
-        } else {
-            tiltFactorRight = min(tiltFactorRight * Self.tiltFactorStep, Self.tiltFactorMax)
-        }
-    }
+    public mutating func tiltUndone(left: Bool) { scaleTilt(left: left, by: Self.tiltFactorStep) }
 
     /// A tilt that fell short was followed by the arrow key the same way: that side needs less of a tilt from now on.
-    public mutating func tiltCorrected(left: Bool) {
-        if left {
-            tiltFactorLeft = max(tiltFactorLeft / Self.tiltFactorStep, Self.tiltFactorMin)
-        } else {
-            tiltFactorRight = max(tiltFactorRight / Self.tiltFactorStep, Self.tiltFactorMin)
-        }
+    public mutating func tiltCorrected(left: Bool) { scaleTilt(left: left, by: 1 / Self.tiltFactorStep) }
+
+    private mutating func scaleTilt(left: Bool, by step: Double) {
+        let side = left ? \Self.tiltFactorLeft : \Self.tiltFactorRight
+        self[keyPath: side] = min(max(self[keyPath: side] * step, Self.tiltFactorMin), Self.tiltFactorMax)
     }
 }
 

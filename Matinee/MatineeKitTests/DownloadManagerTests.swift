@@ -42,7 +42,7 @@ import AVFoundation
         try store.upsertDownload(Download(videoId: id, title: "", channelName: "", channelId: nil, lengthSeconds: nil,
                                           state: .done, bytes: 42, addedAt: .now))
         let downloads = manager()
-        downloads.save(videoId: id, title: "Video", channelName: "", channelId: nil, lengthSeconds: nil)
+        downloads.save(PlaybackItem(videoId: id, title: "Video"))
         #expect(downloads.items.count == 1)
         #expect(downloads.items.first?.state != .done)
         #expect(downloads.items.first?.bytes == nil)
@@ -158,7 +158,7 @@ import AVFoundation
     @Test func pausePersistsAndDeleteDoesNotLeaveAQueuedRow() throws {
         defer { try? FileManager.default.removeItem(at: directory) }
         let original = manager()
-        original.save(videoId: id, title: "", channelName: "", channelId: nil, lengthSeconds: nil)
+        original.save(PlaybackItem(videoId: id))
         original.pause(id)
         let restored = manager()
         #expect(restored.isPaused(id))
@@ -173,9 +173,9 @@ import AVFoundation
     @Test func completionFromAnOldTaskCannotReplaceANewPart() throws {
         defer { try? FileManager.default.removeItem(at: directory) }
         let downloads = manager()
-        downloads.save(videoId: id, title: "", channelName: "", channelId: nil, lengthSeconds: nil)
+        downloads.save(PlaybackItem(videoId: id))
         downloads.delete(id)
-        downloads.save(videoId: id, title: "", channelName: "", channelId: nil, lengthSeconds: nil)
+        downloads.save(PlaybackItem(videoId: id))
         let file = directory.appending(path: "\(id).video.mp4")
         try Data("new".utf8).write(to: file)
         let old = directory.appending(path: "old")

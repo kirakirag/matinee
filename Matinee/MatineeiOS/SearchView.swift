@@ -2,165 +2,14 @@ import MatineeKit
 import Observation
 import SwiftUI
 
-struct SearchRowItem: Identifiable, Equatable {
-    let entry: ListedEntry
-    let title: String
-    let thumbnail: URL?
-    let progress: Double?
-    var id: String { entry.id }
-}
-
-@MainActor @Observable
-final class SearchModel {
-    private static let firstPageSize = 15
-    private static let pageSize = 20
-
-    var query = ""
-    var filter = SearchFilter()
-    private(set) var searched: String?
-    private(set) var rows: [SearchRowItem] = []
-    private(set) var suggestions: [String] = []
-    private(set) var isSearching = false
-    private(set) var isLoadingMore = false
-    private(set) var error: String?
-
-    @ObservationIgnored private let store: Store
-    @ObservationIgnored private let worker: WorkerClient
-    @ObservationIgnored private let dearrow: DeArrowService
-    @ObservationIgnored private let suggestionService: SuggestionService
-    @ObservationIgnored private var pager = SearchPager()
-    @ObservationIgnored private var gate = SuggestionGate()
-    @ObservationIgnored private var entries: [ListedEntry] = []
-    @ObservationIgnored private var progress: [String: Double] = [:]
-    @ObservationIgnored private var branding: [String: Branding] = [:]
-    @ObservationIgnored private var searchTask: Task<Void, Never>?
-    @ObservationIgnored private var suggestionTask: Task<Void, Never>?
-
+extension SearchModel {
     var hasActiveFilter: Bool { filter != SearchFilter() }
+    var error: String? { failure.map { PlaybackFailure.classify($0).message } }
 
-    init(store: Store, worker: WorkerClient, dearrow: DeArrowService, suggestions: SuggestionService = SuggestionService()) {
-        self.store = store
-        self.worker = worker
-        self.dearrow = dearrow
-        self.suggestionService = suggestions
-    }
-
-    func queryChanged() {
-        suggestionTask?.cancel()
-        let token = gate.begin()
-        let q = query
-        guard !q.trimmingCharacters(in: .whitespaces).isEmpty,
-              q != searched,
-              PastedLink.parse(q) == nil else {
-            suggestions = []
-            return
-        }
-        let service = suggestionService
-        suggestionTask = Task {
-            try? await Task.sleep(for: .milliseconds(150))
-            guard !Task.isCancelled else { return }
-            let list = (try? await service.suggestions(for: q)) ?? []
-            guard gate.accepts(token) else { return }
-            suggestions = list
-        }
-    }
-
-    func search(onLink: ((PastedLink) -> Void)? = nil) {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return }
-        if let link = PastedLink.parse(q), let onLink {
-            gate.submit()
-            suggestionTask?.cancel()
-            suggestions = []
-            onLink(link)
-            return
-        }
-        searched = q
-        gate.submit()
-        suggestionTask?.cancel()
-        suggestions = []
-        searchTask?.cancel()
-        error = nil
-        isSearching = true
-        isLoadingMore = false
-        entries = []
-        rebuild()
-        let token = pager.start()
-        let url = YouTubeURL.search(q, filter)
-
-        searchTask = Task {
-            do {
-                let page = try await worker.list(url, first: Self.firstPageSize)
-                guard !Task.isCancelled, let new = pager.received(page, token: token) else { return }
-                isSearching = false
-                entries = new
-                rebuild()
-                decorate(new)
-            } catch is CancellationError {
-                return
-            } catch {
-                guard pager.failed(token: token) else { return }
-                isSearching = false
-                entries = []
-                rebuild()
-                self.error = PlaybackFailure.classify(error).message
-            }
-        }
-    }
-
-    func filterChanged() {
-        guard let searched else { return }
-        query = searched
-        search()
-    }
-
-    func loadMoreIfNeeded(current row: SearchRowItem) {
-        guard let index = entries.firstIndex(where: { $0.id == row.id }),
-              pager.wantsMore(rows: entries.count, lastShown: index),
-              let cursor = pager.cursor,
-              let token = pager.loadMore() else { return }
-        isLoadingMore = true
-        Task {
-            do {
-                let page = try await worker.more(cursor: cursor, n: Self.pageSize)
-                guard let new = pager.received(page, token: token) else { return }
-                isLoadingMore = false
-                entries += new
-                rebuild()
-                decorate(new)
-            } catch {
-                guard pager.failed(token: token) else { return }
-                isLoadingMore = false
-            }
-        }
-    }
-
-    func rebuild() {
-        let defaults = UserDefaults.standard
-        let useTitles = defaults.object(forKey: "dearrowTitles") as? Bool ?? true
-        let useThumbnails = defaults.object(forKey: "dearrowThumbnails") as? Bool ?? true
-        rows = entries.map { e in
-            let b = e.kind == .video ? branding[e.id] : nil
-            let dearrowThumb = useThumbnails ? b?.thumbnailTime.flatMap { DeArrow.thumbnailURL(videoId: e.id, time: $0) } : nil
-            return SearchRowItem(
-                entry: e,
-                title: (useTitles ? b?.title : nil) ?? e.title,
-                thumbnail: e.kind == .channel ? e.thumbnail : dearrowThumb,
-                progress: e.kind == .video ? progress[e.id] : nil
-            )
-        }
-    }
-
-    private func decorate(_ new: [ListedEntry]) {
-        let store = self.store, dearrow = self.dearrow
-        let videoIds = new.filter { $0.kind == .video }.map(\.id)
-        Task {
-            progress = await Task.detached { (try? store.progress()) ?? [:] }.value
-            rebuild()
-            guard !videoIds.isEmpty else { return }
-            branding.merge(await dearrow.branding(for: videoIds)) { $1 }
-            rebuild()
-        }
+    func search(onLink: (PastedLink) -> Void) {
+        guard let link = PastedLink.parse(query.trimmingCharacters(in: .whitespacesAndNewlines)) else { return search() }
+        endSuggestions()
+        onLink(link)
     }
 }
 
@@ -168,7 +17,6 @@ struct SearchView: View {
     @Environment(AppState.self) private var app
     @Bindable var model: SearchModel
     @Binding var path: [SubscriptionDestination]
-    let onOpenSettings: () -> Void
 
     @State private var showFilters = false
     @FocusState private var fieldFocused: Bool
@@ -177,12 +25,12 @@ struct SearchView: View {
         NavigationStack(path: $path) {
             Group {
                 if !model.suggestions.isEmpty {
-                    List(model.suggestions, id: \.self) { text in
+                    List(model.suggestions) { suggestion in
                         Button {
-                            model.query = text
+                            model.query = suggestion.text
                             model.search(onLink: handleLink)
                         } label: {
-                            Label(text, systemImage: "magnifyingglass")
+                            Label(suggestion.text, systemImage: "magnifyingglass")
                                 .foregroundStyle(.primary)
                         }
                     }
@@ -200,7 +48,7 @@ struct SearchView: View {
                     }
                 } else if model.rows.isEmpty {
                     if let searched = model.searched {
-                        ContentUnavailableView.search(text: searched)
+                        ContentUnavailableView.search(text: searched.trimmingCharacters(in: .whitespacesAndNewlines))
                     } else {
                         ContentUnavailableView(
                             "Search YouTube",
@@ -210,23 +58,14 @@ struct SearchView: View {
                     }
                 } else {
                     List {
-                        ForEach(model.rows) { row in
-                            Button { open(row) } label: {
-                                entryView(row)
-                            }
-                            .buttonStyle(PrefetchButtonStyle {
-                                if row.entry.kind == .video { app.prefetch(row.entry.id) }
-                            })
-                            .contextMenu { contextMenu(row) }
-                            .onAppear { model.loadMoreIfNeeded(current: row) }
+                        ForEach(Array(model.rows.enumerated()), id: \.element.id) { index, row in
+                            Button { open(row) } label: { entryView(row) }
+                                .buttonStyle(PrefetchButtonStyle { if row.entry.kind == .video { app.prefetch(row.id) } })
+                                .contextMenu { contextMenu(row) }
+                                .onAppear { model.rowShown(index) }
                         }
                         if model.isLoadingMore {
-                            HStack {
-                                Spacer()
-                                ProgressView()
-                                Spacer()
-                            }
-                            .listRowSeparator(.hidden)
+                            LoadingRow()
                         }
                     }
                     .listStyle(.plain)
@@ -254,14 +93,7 @@ struct SearchView: View {
                 .padding(.bottom, 8)
             }
             .onChange(of: model.query) { model.queryChanged() }
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(action: onOpenSettings) {
-                        Image(systemName: "gearshape")
-                    }
-                    .accessibilityLabel("Settings")
-                }
-            }
+            .toolbar { SettingsButton() }
             .sheet(isPresented: $showFilters) {
                 SearchFilterSheet(filter: $model.filter) {
                     model.filterChanged()
@@ -269,46 +101,28 @@ struct SearchView: View {
                 .modifier(SyncFileAlerts())
                 .presentationDetents([.medium])
             }
-            .navigationDestination(for: SubscriptionDestination.self) { dest in
-                SubscriptionDestinationView(destination: dest, path: $path)
-            }
+            .subscriptionDestinations(path: $path)
         }
     }
 
     @ViewBuilder
-    private func entryView(_ row: SearchRowItem) -> some View {
+    private func entryView(_ row: EntryRow) -> some View {
         let entry = row.entry
         switch entry.kind {
         case .video:
-            let meta = entry.views.flatMap { $0 > 0 ? Formatters.views($0) : nil }
-            VideoRowView(
-                videoId: entry.id,
-                title: row.title,
-                channelName: entry.channel,
-                channelId: entry.channelId,
-                thumbnailURL: row.thumbnail,
-                durationSeconds: entry.duration,
-                metadata: meta,
-                progress: row.progress
-            )
+            VideoRowView(item: row.item, metadata: entry.views.flatMap { $0 > 0 ? Formatters.views($0) : nil }, progress: row.progress)
         case .channel:
+            let subscribed = app.subscriptions.contains(entry.id)
             HStack(spacing: 12) {
-                ChannelAvatarView(url: entry.thumbnail, name: entry.title, size: 52)
+                Avatar(url: entry.thumbnail, name: entry.title, size: 52)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(entry.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text(app.subscriptions.contains(entry.id) ? "Subscribed" : "Channel")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Text(entry.title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary).lineLimit(1)
+                    Text(subscribed ? "Subscribed" : "Channel").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button(app.subscriptions.contains(entry.id) ? "Subscribed" : "Subscribe") {
-                    app.subscriptions.toggle(entry.id, name: entry.title, thumbnail: entry.thumbnail)
-                }
-                .font(.caption.weight(.semibold))
-                .buttonStyle(.bordered)
+                Button(subscribed ? "Subscribed" : "Subscribe") { toggleSubscription(entry) }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.bordered)
             }
             .padding(.vertical, 4)
             .contentShape(Rectangle())
@@ -319,29 +133,19 @@ struct SearchView: View {
                     .frame(width: 132, height: 74)
                     .overlay {
                         VStack(spacing: 4) {
-                            Image(systemName: "list.bullet.rectangle")
-                                .font(.title3)
+                            Image(systemName: "list.bullet.rectangle").font(.title3)
                             if let count = entry.count {
-                                Text(Formatters.count(count, singular: "video", plural: "videos"))
-                                    .font(.caption2.weight(.medium))
+                                Text(Formatters.count(count, singular: "video", plural: "videos")).font(.caption2.weight(.medium))
                             }
                         }
                         .foregroundStyle(.secondary)
                     }
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(entry.title)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
+                    Text(entry.title).font(.subheadline.weight(.medium)).foregroundStyle(.primary).lineLimit(2)
                     if let channel = entry.channel, !channel.isEmpty {
-                        Text(channel)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        Text(channel).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
-                    Text("Playlist")
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
+                    Text("Playlist").font(.caption).foregroundStyle(.tertiary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -351,66 +155,28 @@ struct SearchView: View {
     }
 
     @ViewBuilder
-    private func contextMenu(_ row: SearchRowItem) -> some View {
-        let entry = row.entry
-        if entry.kind == .video, let cid = entry.channelId, ChannelID.isValid(cid) {
-            Button {
-                path.append(.channel(.id(cid), name: entry.channel))
-            } label: {
-                Label("Open Channel", systemImage: "person.circle")
+    private func contextMenu(_ row: EntryRow) -> some View {
+        switch row.entry.kind {
+        case .video:
+            VideoMenu(app: app, item: row.item, path: $path, qualities: true)
+        case .channel:
+            let subscribed = app.subscriptions.contains(row.id)
+            Button(subscribed ? "Unsubscribe" : "Subscribe", systemImage: subscribed ? "person.badge.minus" : "person.badge.plus") {
+                toggleSubscription(row.entry)
             }
-        }
-        if entry.kind == .video {
-            Menu {
-                Button("Best") {
-                    app.downloads.save(videoId: entry.id, title: entry.title,
-                                       channelName: entry.channel ?? "", channelId: entry.channelId,
-                                       lengthSeconds: entry.duration)
-                }
-                ForEach([1080, 720, 480], id: \.self) { h in
-                    Button("\(h)p") {
-                        app.downloads.save(videoId: entry.id, title: entry.title,
-                                           channelName: entry.channel ?? "", channelId: entry.channelId,
-                                           lengthSeconds: entry.duration, maxHeight: h)
-                    }
-                }
-            } label: {
-                Label("Download", systemImage: "arrow.down.circle")
-            }
-        }
-        if entry.kind == .video, let url = YouTubeURL.watchURL(videoId: entry.id) {
-            ShareLink(item: url) {
-                Label("Share Link", systemImage: "square.and.arrow.up")
-            }
-        }
-        if entry.kind == .channel {
-            Button {
-                app.subscriptions.toggle(entry.id, name: entry.title, thumbnail: entry.thumbnail)
-            } label: {
-                Label(app.subscriptions.contains(entry.id) ? "Unsubscribe" : "Subscribe",
-                      systemImage: app.subscriptions.contains(entry.id) ? "person.badge.minus" : "person.badge.plus")
-            }
+        case .playlist: EmptyView()
         }
     }
 
-    private func open(_ row: SearchRowItem) {
-        let entry = row.entry
-        switch entry.kind {
-        case .video:
-            app.player.open(.init(
-                videoId: entry.id,
-                title: entry.title,
-                channelName: entry.channel ?? "",
-                channelId: entry.channelId,
-                lengthSeconds: entry.duration,
-                publishedAt: nil,
-                displayTitle: row.title,
-                thumbnailURL: row.thumbnail
-            ))
-        case .channel:
-            path.append(.channel(.id(entry.id), name: entry.title))
-        case .playlist:
-            path.append(.playlist(entry.id, title: entry.title))
+    private func toggleSubscription(_ channel: ListedEntry) {
+        app.subscriptions.toggle(channel.id, name: channel.title, thumbnail: channel.thumbnail)
+    }
+
+    private func open(_ row: EntryRow) {
+        switch row.entry.kind {
+        case .video: app.player.open(row.item)
+        case .channel: path.append(.channel(.id(row.id), name: row.entry.title))
+        case .playlist: path.append(.playlist(row.id, title: row.entry.title))
         }
     }
 
@@ -425,30 +191,12 @@ private struct SearchFilterSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Picker("Sort by", selection: $filter.sort) {
-                    ForEach(SearchFilter.Sort.allCases, id: \.self) { s in
-                        Text(s.title).tag(s)
-                    }
-                }
-                Picker("Upload date", selection: $filter.date) {
-                    ForEach(SearchFilter.UploadDate.allCases, id: \.self) { d in
-                        Text(d.title).tag(d)
-                    }
-                }
-                Picker("Type", selection: $filter.type) {
-                    ForEach(SearchFilter.Kind.allCases, id: \.self) { t in
-                        Text(t.title).tag(t)
-                    }
-                }
-                Picker("Duration", selection: $filter.duration) {
-                    ForEach(SearchFilter.Length.allCases, id: \.self) { l in
-                        Text(l.title).tag(l)
-                    }
-                }
+                Picker("Sort by", selection: $filter.sort) { ForEach(SearchFilter.Sort.allCases, id: \.self) { Text($0.title) } }
+                Picker("Upload date", selection: $filter.date) { ForEach(SearchFilter.UploadDate.allCases, id: \.self) { Text($0.title) } }
+                Picker("Type", selection: $filter.type) { ForEach(SearchFilter.Kind.allCases, id: \.self) { Text($0.title) } }
+                Picker("Duration", selection: $filter.duration) { ForEach(SearchFilter.Length.allCases, id: \.self) { Text($0.title) } }
                 if filter != SearchFilter() {
-                    Button("Reset filters") {
-                        filter = SearchFilter()
-                    }
+                    Button("Reset filters") { filter = SearchFilter() }
                 }
             }
             .navigationTitle("Filters")

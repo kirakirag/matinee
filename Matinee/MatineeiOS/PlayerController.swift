@@ -6,7 +6,7 @@ import Observation
 import os
 
 @MainActor @Observable
-final class PlayerController: NSObject {
+final class PlayerController: NSObject, PlaylistPlayer {
     enum Phase: Equatable {
         case idle
         case resolving
@@ -16,23 +16,7 @@ final class PlayerController: NSObject {
         case failed(PlaybackFailure)
     }
 
-    struct Item: Equatable, Identifiable {
-        let videoId: String
-        /// Original title saved to history.
-        var title: String
-        var channelName: String
-        var channelId: String?
-        var lengthSeconds: Int?
-        let publishedAt: Date?
-        /// DeArrow title shown in UI and Now Playing only.
-        var displayTitle: String? = nil
-        var thumbnailURL: URL? = nil
-        /// Explicit start position (e.g. `t=` from a pasted link), overriding history resume.
-        var startAt: Double? = nil
-
-        var id: String { videoId }
-        var shownTitle: String { displayTitle ?? title }
-    }
+    typealias Item = PlaybackItem
 
     enum SelectedSubtitle: Equatable {
         case off
@@ -71,8 +55,6 @@ final class PlayerController: NSObject {
     @ObservationIgnored private var hasReportedTime = false
     @ObservationIgnored private var currentStream: HLSStream?
     @ObservationIgnored private var pendingSeek: UUID?
-    @ObservationIgnored private var queue: PlayQueue<Item>?
-    @ObservationIgnored private var queueToken = 0
     @ObservationIgnored private var audibleGroup: AVMediaSelectionGroup?
     @ObservationIgnored private var legibleGroup: AVMediaSelectionGroup?
     @ObservationIgnored private var subtitleCues: [SubtitleCues.Cue] = []
@@ -95,15 +77,7 @@ final class PlayerController: NSObject {
     private(set) var speed: Float = 1.0
 
     // Queue
-    private(set) var queueInfo: (position: Int, count: Int)?
-    private(set) var queueTitle: String?
-    var hasNext: Bool { queue.map { $0.position + 1 < $0.count } ?? false }
-    var hasPrevious: Bool { queue.map { $0.position > 0 } ?? false }
-
-    private func nextQueueItem() -> Item? {
-        guard var q = queue else { return nil }
-        return q.next()
-    }
+    private(set) var queue = OpenQueue() { didSet { updateRemoteQueueCommands() } }
 
     // Quality & Audio
     private(set) var qualities: [Int] = []
@@ -134,20 +108,9 @@ final class PlayerController: NSObject {
     var currentDownloadState: Download.State? { item.flatMap { downloads.state(for: $0.videoId) } }
 
     func downloadCurrent(maxHeight: Int? = nil) {
-        guard let item else { return }
-        downloads.save(
-            videoId: item.videoId,
-            title: item.title,
-            channelName: item.channelName,
-            channelId: item.channelId,
-            lengthSeconds: item.lengthSeconds ?? duration.map { Int($0) },
-            maxHeight: maxHeight
-        )
-    }
-
-    private static var defaultMaxHeight: Int? {
-        let h = UserDefaults.standard.integer(forKey: "defaultQuality")
-        return h > 0 ? h : nil
+        guard var item else { return }
+        item.lengthSeconds = item.lengthSeconds ?? duration.map { Int($0) }
+        downloads.save(item, maxHeight: maxHeight)
     }
 
     private static var subtitleLanguage: String {
@@ -180,54 +143,21 @@ final class PlayerController: NSObject {
     // MARK: Opening & Queue
 
     func open(_ item: Item) {
-        queueToken += 1
-        queue = nil
-        queueInfo = nil
-        queueTitle = nil
+        queue.clear()
         start(item)
     }
 
     @discardableResult
     func open(_ items: [Item], start index: Int, title: String? = nil) -> Int {
-        queueToken += 1
-        let q = PlayQueue(items, start: index)
-        guard let first = q.current else { return queueToken }
-        queue = q
-        queueTitle = title
-        publishQueue()
+        guard let first = queue.open(items, start: index, title: title) else { return queue.token }
         start(first)
-        return queueToken
+        return queue.token
     }
 
-    func appendToQueue(_ items: [Item], token: Int) {
-        guard token == queueToken, var q = queue, !items.isEmpty else { return }
-        q.append(contentsOf: items)
-        queue = q
-        publishQueue()
-    }
-
-    func isCurrentQueue(_ token: Int) -> Bool {
-        token == queueToken && queue != nil
-    }
-
-    func playNext() {
-        guard var q = queue, let next = q.next() else { return }
-        queue = q
-        publishQueue()
-        start(next)
-    }
-
-    func playPrevious() {
-        guard var q = queue, let prev = q.previous() else { return }
-        queue = q
-        publishQueue()
-        start(prev)
-    }
-
-    private func publishQueue() {
-        queueInfo = queue.map { (position: $0.position, count: $0.count) }
-        updateRemoteQueueCommands()
-    }
+    func appendToQueue(_ items: [Item], token: Int) { queue.append(items, token: token) }
+    func isCurrentQueue(_ token: Int) -> Bool { queue.isCurrent(token) }
+    func playNext() { if let next = queue.next() { start(next) } }
+    func playPrevious() { if let previous = queue.previous() { start(previous) } }
 
     private func start(_ item: Item) {
         onOpen?()
@@ -250,7 +180,7 @@ final class PlayerController: NSObject {
         self.isPaused = false
         self.isBuffering = false
         self.qualities = []
-        self.selectedMaxHeight = Self.defaultMaxHeight
+        self.selectedMaxHeight = Item.defaultMaxHeight
         self.audibleGroup = nil
         self.legibleGroup = nil
         self.audioOptions = []
@@ -304,9 +234,7 @@ final class PlayerController: NSObject {
         isPresented = false
         phase = .idle
         item = nil
-        queue = nil
-        queueTitle = nil
-        publishQueue()
+        queue.clear()
         Task { [prefetcher] in await prefetcher.cancel() }
         currentStream = nil
         isPaused = false
@@ -576,32 +504,18 @@ final class PlayerController: NSObject {
     // MARK: History
 
     private func resumePosition(for item: Item) async -> Double {
-        guard let entry = await history.entry(for: item.videoId), entry.positionSeconds > 10 else { return 0 }
-        if let total = item.lengthSeconds ?? entry.lengthSeconds, entry.positionSeconds >= Double(total) - 15 { return 0 }
-        return entry.positionSeconds
+        item.resumePosition(await history.entry(for: item.videoId))
     }
 
     private func reportIfWatched() {
-        guard let item, hasReportedTime,
-              DownloadCache.isFinished(position: position, length: item.lengthSeconds ?? duration.map { Int($0) }) else { return }
+        guard let item, hasReportedTime, item.watched(to: position, of: duration).isFinished else { return }
         onWatched?(item.videoId)
     }
 
     func saveHistory() {
         guard let item, hasReportedTime, !item.title.isEmpty else { return }
-        let length = item.lengthSeconds ?? duration.map { Int($0) }
-        let entry = HistoryEntry(
-            videoId: item.videoId,
-            title: item.title,
-            channelId: item.channelId,
-            channelName: item.channelName,
-            lengthSeconds: length,
-            publishedAt: item.publishedAt,
-            watchedAt: .now,
-            positionSeconds: position
-        )
         lastHistorySave = .now
-        history.record(entry)
+        history.record(item.watched(to: position, of: duration))
     }
 
     // MARK: Picture in Picture
@@ -823,7 +737,7 @@ final class PlayerController: NSObject {
                       self.avPlayer.currentItem === playerItem else { return }
                 if let d = self.duration { self.position = d }
                 self.saveHistory()
-                if self.hasNext {
+                if self.queue.hasNext {
                     self.playNext()
                 } else {
                     self.isPaused = true
@@ -863,7 +777,7 @@ final class PlayerController: NSObject {
                     self.didLogFirstFrame = true
                     PerfLog.mark("firstFrame", detail: "play=\(self.session.token) source=\(self.playingLocalFile ? "local" : "remote") ms=\(PerfLog.ms(since: self.openedAt))")
                 }
-                if !self.didPrefetchNext, secs > 3, let nextItem = self.nextQueueItem() {
+                if !self.didPrefetchNext, secs > 3, let nextItem = self.queue.upcoming {
                     self.didPrefetchNext = true
                     Task { await self.prefetcher.prefetch(nextItem.videoId) }
                 }
@@ -921,80 +835,48 @@ final class PlayerController: NSObject {
         guard !remoteCommandsRegistered else { return }
         remoteCommandsRegistered = true
         let center = MPRemoteCommandCenter.shared()
-        center.playCommand.isEnabled = true
-        center.playCommand.addTarget { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, self.item != nil else { return .noActionableNowPlayingItem }
-                self.play()
-                return .success
+        /// Runs `action` for the command, which says so when there's nothing to act on.
+        func on(_ command: MPRemoteCommand, _ action: @escaping (PlayerController, MPRemoteCommandEvent) -> Bool) {
+            command.isEnabled = true
+            command.addTarget { [weak self] event in
+                MainActor.assumeIsolated {
+                    guard let self, self.item != nil, action(self, event) else { return .noActionableNowPlayingItem }
+                    return .success
+                }
             }
         }
-        center.pauseCommand.isEnabled = true
-        center.pauseCommand.addTarget { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, self.item != nil else { return .noActionableNowPlayingItem }
-                self.pause()
-                return .success
+        on(center.playCommand) { player, _ in player.play(); return true }
+        on(center.pauseCommand) { player, _ in player.pause(); return true }
+        on(center.togglePlayPauseCommand) { player, _ in player.togglePlayPause(); return true }
+        on(center.nextTrackCommand) { player, _ in
+            guard player.queue.hasNext else { return false }
+            player.playNext()
+            return true
+        }
+        on(center.previousTrackCommand) { player, _ in
+            guard player.queue.hasPrevious else { return false }
+            player.playPrevious()
+            return true
+        }
+        for (command, direction) in [(center.skipForwardCommand, 1.0), (center.skipBackwardCommand, -1.0)] {
+            command.preferredIntervals = [10]
+            on(command) { player, event in
+                player.seek(by: direction * ((event as? MPSkipIntervalCommandEvent)?.interval ?? 10))
+                return true
             }
         }
-        center.togglePlayPauseCommand.isEnabled = true
-        center.togglePlayPauseCommand.addTarget { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, self.item != nil else { return .noActionableNowPlayingItem }
-                self.togglePlayPause()
-                return .success
-            }
-        }
-        center.nextTrackCommand.addTarget { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, self.hasNext else { return .noActionableNowPlayingItem }
-                self.playNext()
-                return .success
-            }
-        }
-        center.previousTrackCommand.addTarget { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, self.hasPrevious else { return .noActionableNowPlayingItem }
-                self.playPrevious()
-                return .success
-            }
-        }
-        center.skipForwardCommand.isEnabled = true
-        center.skipForwardCommand.preferredIntervals = [10]
-        center.skipForwardCommand.addTarget { [weak self] event in
-            MainActor.assumeIsolated {
-                guard let self, self.item != nil else { return .noActionableNowPlayingItem }
-                let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 10
-                self.seek(by: interval)
-                return .success
-            }
-        }
-        center.skipBackwardCommand.isEnabled = true
-        center.skipBackwardCommand.preferredIntervals = [10]
-        center.skipBackwardCommand.addTarget { [weak self] event in
-            MainActor.assumeIsolated {
-                guard let self, self.item != nil else { return .noActionableNowPlayingItem }
-                let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 10
-                self.seek(by: -interval)
-                return .success
-            }
-        }
-        center.changePlaybackPositionCommand.isEnabled = true
-        center.changePlaybackPositionCommand.addTarget { [weak self] event in
-            MainActor.assumeIsolated {
-                guard let self, self.item != nil,
-                      let e = event as? MPChangePlaybackPositionCommandEvent else { return .noActionableNowPlayingItem }
-                self.seek(to: e.positionTime)
-                return .success
-            }
+        on(center.changePlaybackPositionCommand) { player, event in
+            guard let event = event as? MPChangePlaybackPositionCommandEvent else { return false }
+            player.seek(to: event.positionTime)
+            return true
         }
         updateRemoteQueueCommands()
     }
 
     private func updateRemoteQueueCommands() {
         let center = MPRemoteCommandCenter.shared()
-        center.nextTrackCommand.isEnabled = hasNext
-        center.previousTrackCommand.isEnabled = hasPrevious
+        center.nextTrackCommand.isEnabled = queue.hasNext
+        center.previousTrackCommand.isEnabled = queue.hasPrevious
     }
 
     private func publishNowPlaying(force: Bool) {

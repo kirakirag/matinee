@@ -125,9 +125,6 @@ private struct SidebarButton: ViewModifier {
                         .frame(width: frame.width, height: frame.height)
                         .accessibilityLabel("Toggle Sidebar")
                         .help("Hide or Show the Sidebar (B)")
-                        #if DEBUG
-                        .background { if sidebarProbeEnabled { Color.red.opacity(0.5) } }
-                        #endif
                         .offset(x: frame.minX, y: frame.minY)
                         .ignoresSafeArea()
                 }
@@ -190,18 +187,12 @@ private struct SystemSidebarButton: NSViewRepresentable {
             hideSidebarToggle()
         }
         func hideSidebarToggle() {
-            #if DEBUG
-            if sidebarProbeEnabled { print("PROBE hide", window?.toolbar?.items.map(\.itemIdentifier.rawValue) as Any) }
-            #endif
             window?.toolbar?.items.forEach(Self.hideIfSidebarToggle)
         }
 
         private static func hideIfSidebarToggle(_ item: NSToolbarItem) {
             guard !item.isHidden, item.itemIdentifier.rawValue.hasSuffix(".toggleSidebar") else { return }
             item.isHidden = true
-            #if DEBUG
-            if sidebarProbeEnabled { print("PROBE hid", ObjectIdentifier(item)) }
-            #endif
         }
         private static func splitView(in view: NSView) -> NSSplitView? {
             if let split = view as? NSSplitView, split.delegate is NSSplitViewController { return split }

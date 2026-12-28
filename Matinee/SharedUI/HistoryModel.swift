@@ -121,13 +121,10 @@ struct HistoryItem: Identifiable, Equatable {
     }
 
     func rebuild() {
-        let defaults = UserDefaults.standard
-        let useTitles = defaults.object(forKey: "dearrowTitles") as? Bool ?? true
-        let useThumbnails = defaults.object(forKey: "dearrowThumbnails") as? Bool ?? true
+        let display = DeArrowDisplay()
         items = entries.map { entry in
             let b = branding[entry.videoId]
-            let thumbnail = useThumbnails ? b?.thumbnailTime.flatMap { DeArrow.thumbnailURL(videoId: entry.videoId, time: $0) } : nil
-            return HistoryItem(entry: entry, title: (useTitles ? b?.title : nil) ?? entry.title, thumbnail: thumbnail)
+            return HistoryItem(entry: entry, title: display.title(b, or: entry.title), thumbnail: display.thumbnail(b, videoId: entry.videoId))
         }
         filter()
         onContent?(items.count)

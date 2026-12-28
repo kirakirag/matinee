@@ -58,13 +58,6 @@ public struct HubFile: Sendable, Equatable {
     public let size: Int64
     public let sha256: String?
 
-    public init(spec: ModelSpec, path: String, size: Int64, sha256: String?) {
-        self.spec = spec
-        self.path = path
-        self.size = size
-        self.sha256 = sha256
-    }
-
     public static func session(wifiOnly: Bool) -> URLSession {
         let config = URLSessionConfiguration.default
         if wifiOnly {

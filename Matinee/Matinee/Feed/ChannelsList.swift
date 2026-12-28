@@ -36,7 +36,7 @@ struct ChannelsList: View {
                   contextMenu: [("Copy Link", { nav.copy(YouTubeURL.channel(.id($0.id)).url) }),
                                 ("Subscribe or Unsubscribe", { toggle($0) })]) { row in
             HStack(spacing: 12) {
-                Avatar(id: row.id, url: row.channel.thumbnailURL).frame(width: 40, height: 40)
+                Avatar(url: row.channel.thumbnailURL, size: 40)
                 Text(row.channel.name).font(.body.weight(.medium)).lineLimit(1)
                 Spacer()
                 if !row.subscribed { Text("Unsubscribed").font(.caption).foregroundStyle(.secondary) }

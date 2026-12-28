@@ -77,8 +77,11 @@ final class AppState {
         let feed = FeedModel(store: store, service: feedService, dearrow: dearrow) {
             PerfLog.markFirstContent(source: "feed", count: $0)
         }
-        let forYou = ForYouModel(store: store, related: related, dearrow: dearrow, subscriptions: subscriptions)
-        let search = SearchModel(store: store, worker: worker, dearrow: dearrow)
+        let forYou = ForYouModel(store: store, related: related, dearrow: dearrow, undoDuration: .seconds(5)) {
+            PerfLog.markFirstContent(source: "forYou", count: $0)
+        }
+        forYou.subscriptions = subscriptions
+        let search = SearchModel(store: store, worker: worker, dearrow: dearrow, suggestions: SuggestionService())
         let history = HistoryModel(store: store, dearrow: dearrow) {
             PerfLog.markFirstContent(source: "history", count: $0)
         }
@@ -93,7 +96,7 @@ final class AppState {
                 }
                 if changes.history + changes.dismissals + changes.channels > 0 {
                     forYou.session.invalidate()
-                    if forYou.isVisible { await forYou.load() }
+                    if forYou.isVisible { await forYou.load()?.value }
                 }
             }
         }
@@ -181,8 +184,7 @@ final class AppState {
     func openLink(_ link: PastedLink) {
         switch link {
         case .video(let id, let start):
-            player.open(.init(videoId: id, title: "", channelName: "", channelId: nil, lengthSeconds: nil,
-                              publishedAt: nil, startAt: start))
+            player.open(PlaybackItem(videoId: id, startAt: start))
         case .channel(let ref):
             searchPath.append(.channel(ref, name: nil))
         case .playlist(let id):

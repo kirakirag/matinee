@@ -90,8 +90,7 @@ struct SettingsView: View {
         Form {
             Section("Playback") {
                 Picker("Default quality", selection: $defaultQuality) {
-                    Text("Best").tag(0)
-                    ForEach([2160, 1440, 1080, 720, 480], id: \.self) { Text("\($0)p").tag($0) }
+                    ForEach(SettingsFile.qualities, id: \.self) { Text($0 == 0 ? "Best" : "\($0)p").tag($0) }
                 }
                 .row(.quality, selected)
                 Toggle("Use OpenGL instead of Metal", isOn: $openglPlayback)
@@ -189,44 +188,33 @@ struct SettingsView: View {
             if file == .subscriptions, let subscriptions {
                 subscriptionsNote = "Importing…"
                 Task {
-                    subscriptionsNote = await Self.importSubscriptions(url, into: store)
+                    subscriptionsNote = await Self.importFile(url) { data in
+                        let channels = try TakeoutSubscriptions.parse(data)
+                        return "Imported \(channels.count) channels (\(try store.addSubscriptions(channels)) new)."
+                    }
                     await subscriptions.reload()
                 }
             } else {
                 importNote = "Importing…"
                 Task {
-                    importNote = await Self.importTakeout(url, into: store)
+                    importNote = await Self.importFile(url) { data in
+                        let watches = try TakeoutHistory.parse(data)
+                        return "Imported \(watches.count) videos (\(try store.saveImportedWatches(watches)) new)."
+                    }
                 }
             }
         }
     }
 
-    /// Reads a Takeout subscriptions.csv off the main thread; the note says what happened.
-    private static func importSubscriptions(_ url: URL, into store: Store) async -> String {
+    /// Reads a Takeout file off the main thread; the note says what happened.
+    private static func importFile(_ url: URL, _ save: @escaping @Sendable (Data) throws -> String) async -> String {
         await Task.detached {
             let access = url.startAccessingSecurityScopedResource()
             defer { if access { url.stopAccessingSecurityScopedResource() } }
             do {
-                let channels = try TakeoutSubscriptions.parse(Data(contentsOf: url))
-                let added = try store.addSubscriptions(channels)
-                return "Imported \(channels.count) channels (\(added) new)."
+                return try save(Data(contentsOf: url))
             } catch is TakeoutSubscriptions.NotTakeout {
                 return "That isn't a Takeout subscriptions.csv."
-            } catch {
-                return "Couldn't import: \(error.localizedDescription)"
-            }
-        }.value
-    }
-
-    /// Reads a Takeout watch-history.json off the main thread; the note says what happened.
-    private static func importTakeout(_ url: URL, into store: Store) async -> String {
-        await Task.detached {
-            let access = url.startAccessingSecurityScopedResource()
-            defer { if access { url.stopAccessingSecurityScopedResource() } }
-            do {
-                let watches = try TakeoutHistory.parse(Data(contentsOf: url))
-                let added = try store.saveImportedWatches(watches)
-                return "Imported \(watches.count) videos (\(added) new)."
             } catch is TakeoutHistory.NotTakeout {
                 return "Not a Takeout watch-history.json (export as JSON)."
             } catch {
@@ -371,12 +359,12 @@ private struct ModelsRow: View {
                 Text("Download failed: \(e)").font(.caption).foregroundStyle(.red)
                 Button("Retry") { models.download() }.disabled(!enabled)
             case .absent:
-                Text(enabled ? "Not downloaded" : "Not downloaded").font(.caption)
+                Text("Not downloaded").font(.caption)
                 if enabled { Button("Download") { models.download() } }
             }
             Spacer()
             if models.bytesOnDisk > 0 {
-                Text(ByteCountFormatter.string(fromByteCount: models.bytesOnDisk, countStyle: .file))
+                Text(DownloadFormat.bytes(models.bytesOnDisk))
                     .font(.caption).monospacedDigit().foregroundStyle(.secondary)
                 Button("Delete Models") { models.delete() }
             }
@@ -419,17 +407,4 @@ private struct DownloadLimitSlider: View {
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Downloads limit")
     }
-}
-
-/// One SponsorBlock category's switch, stored under `sponsorblock.<id>` as `SponsorBlock.enabledCategories` reads it.
-private struct SkipToggle: View {
-    let title: String
-    @AppStorage private var isOn: Bool
-
-    init(id: String, title: String, defaultOn: Bool) {
-        self.title = title
-        _isOn = AppStorage(wrappedValue: defaultOn, "sponsorblock.\(id)")
-    }
-
-    var body: some View { Toggle(title, isOn: $isOn) }
 }

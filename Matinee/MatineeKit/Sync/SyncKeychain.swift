@@ -10,16 +10,6 @@ public struct SyncDevice: Codable, Sendable, Equatable, Identifiable {
     public var lastHost: String?
     public var lastPort: UInt16?
     public var lastSyncedAt: Date?
-
-    public init(id: String, name: String, key: Data, lastHost: String? = nil, lastPort: UInt16? = nil,
-                lastSyncedAt: Date? = nil) {
-        self.id = id
-        self.name = name
-        self.key = key
-        self.lastHost = lastHost
-        self.lastPort = lastPort
-        self.lastSyncedAt = lastSyncedAt
-    }
 }
 
 /// Abstracts storage of this device's identity and paired device keys so tests never touch the user's Keychain.

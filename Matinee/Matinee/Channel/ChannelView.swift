@@ -10,8 +10,6 @@ struct ChannelView: View {
     @Environment(PlaybackController.self) private var player: PlaybackController?
     @Environment(Subscriptions.self) private var subscriptions: Subscriptions?
 
-    @AppStorage("dearrowTitles") private var dearrowTitles = true
-    @AppStorage("dearrowThumbnails") private var dearrowThumbnails = true
     @State private var selection: String?
     @State private var listFocus = 0
 
@@ -50,7 +48,7 @@ struct ChannelView: View {
             }
             TableList(items: model.rows, selection: $selection, rowHeight: 78, focusRequest: listFocus,
                       onActivate: { activate($0) },
-                      onDwell: { if case .video(let v, _, _, _) = $0.kind { player?.prefetch(v.videoId) } },
+                      onDwell: { if case .video(let v) = $0.kind { player?.prefetch(v.id) } },
                       onKey: { _, key in
                           guard key == "d" else { return false }
                           toggleSubscription()
@@ -76,9 +74,7 @@ struct ChannelView: View {
             }
         }
         // `d` also works with no row selected (an empty or failed list), where the table passes no key on.
-        .background {
-            Button("") { toggleSubscription() }.keyboardShortcut("d", modifiers: []).opacity(0).allowsHitTesting(false)
-        }
+        .shortcut("d") { toggleSubscription() }
         .onChange(of: nav.deleteRequest) {
             guard subscribed, nav.section == section, nav.paths[section]?.last == .channel(ref, name: name) else { return }
             toggleSubscription()
@@ -88,8 +84,7 @@ struct ChannelView: View {
                   let row = model.rows.first(where: { $0.id == selection }) else { return }
             nav.copy(link(row))
         }
-        .onChange(of: dearrowTitles) { model.rebuild() }
-        .onChange(of: dearrowThumbnails) { model.rebuild() }
+        .onDeArrowChange { model.rebuild() }
         .onChange(of: model.rows) {
             // Never the divider: it can move down while selected when the videos arrive.
             if selection == nil || selection == "divider", let first = model.rows.first(where: \.isSelectable) { selection = first.id }
@@ -100,7 +95,7 @@ struct ChannelView: View {
 
     private func link(_ row: ChannelRow) -> URL? {
         switch row.kind {
-        case .video(let v, _, _, _): YouTubeURL.watchURL(videoId: v.videoId)
+        case .video(let v): YouTubeURL.watchURL(videoId: v.id)
         case .playlist(let p): YouTubeURL.playlist(p.id).url
         case .allVideos(let id): YouTubeURL.playlist(id).url
         case .divider: nil
@@ -109,9 +104,8 @@ struct ChannelView: View {
 
     private func activate(_ row: ChannelRow) {
         switch row.kind {
-        case .video(let v, _, _, _):
-            let items = model.queueItems
-            if let start = items.firstIndex(where: { $0.videoId == v.videoId }) { player?.open(items, start: start) }
+        case .video(let v):
+            if let start = model.videoRows.firstIndex(where: { $0.id == v.id }) { player?.open(model.videoRows.map(\.item), start: start) }
         case .playlist(let p):
             nav.push(.playlist(id: p.id, title: p.title))
         case .allVideos(let id):
@@ -127,31 +121,12 @@ private struct ChannelRowView: View {
 
     var body: some View {
         switch row.kind {
-        case .video(let v, let title, let thumbnail, let progress):
-            HStack(alignment: .top, spacing: 10) {
-                Thumbnail(videoId: v.videoId, url: thumbnail, channelId: v.channelId).frame(width: 120)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title).font(.body.weight(.medium)).lineLimit(2)
-                    Text(v.publishedAt, format: .relative(presentation: .named))
-                        .font(.caption).foregroundStyle(.tertiary)
-                    if let progress {
-                        ProgressView(value: progress)
-                            .progressViewStyle(.linear).controlSize(.small).frame(maxWidth: 160)
-                    }
-                }
-            }
-            .padding(.vertical, 3)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        case .video(let v):
+            VideoRow(item: v.item, showsChannel: false, progress: v.progress) { RowNote(v.video.publishedAt) }
         case .playlist(let p):
-            HStack(alignment: .top, spacing: 10) {
-                Thumbnail(videoId: p.id, url: nil).frame(width: 120)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(p.title).font(.body.weight(.medium)).lineLimit(2)
-                    if let count = p.count { Text("\(count) videos").font(.caption).foregroundStyle(.tertiary) }
-                }
+            VideoRow(item: PlaybackItem(videoId: p.id, title: p.title), showsChannel: false) {
+                if let count = p.count { RowNote("\(count) videos") }
             }
-            .padding(.vertical, 3)
-            .frame(maxWidth: .infinity, alignment: .leading)
         case .allVideos:
             Label("All videos", systemImage: "list.bullet")
                 .font(.body.weight(.medium))

@@ -14,14 +14,10 @@ struct FeedRow: Identifiable, Equatable {
     var id: String { video.videoId }
 
     static func make(_ videos: [FeedVideo], branding: [String: Branding], progress: [String: Double]) -> [FeedRow] {
-        let defaults = UserDefaults.standard
-        let useTitles = defaults.object(forKey: "dearrowTitles") as? Bool ?? true
-        let useThumbnails = defaults.object(forKey: "dearrowThumbnails") as? Bool ?? true
+        let display = DeArrowDisplay()
         return videos.map { v in
             let b = branding[v.videoId]
-            return FeedRow(video: v,
-                           title: (useTitles ? b?.title : nil) ?? v.title,
-                           thumbnail: useThumbnails ? b?.thumbnailTime.flatMap { DeArrow.thumbnailURL(videoId: v.videoId, time: $0) } : nil,
+            return FeedRow(video: v, title: display.title(b, or: v.title), thumbnail: display.thumbnail(b, videoId: v.videoId),
                            progress: progress[v.videoId])
         }
     }

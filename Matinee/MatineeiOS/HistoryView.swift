@@ -5,8 +5,6 @@ struct HistoryView: View {
     @Environment(AppState.self) private var app
     @Bindable var model: HistoryModel
     @Binding var path: [SubscriptionDestination]
-    let onOpenVideo: (HistoryItem) -> Void
-    let onOpenSettings: () -> Void
     @State private var filterOpen = false
     @FocusState private var filterFocused: Bool
     @Namespace private var glass
@@ -72,47 +70,15 @@ struct HistoryView: View {
                 } else {
                     List {
                         ForEach(model.shown) { item in
-                            Button { onOpenVideo(item) } label: {
-                                VideoRowView(
-                                    videoId: item.entry.videoId,
-                                    title: item.title,
-                                    channelName: item.entry.channelName,
-                                    channelId: item.entry.channelId,
-                                    thumbnailURL: item.thumbnail,
-                                    durationSeconds: item.entry.lengthSeconds,
-                                    publishedAt: item.entry.watchedAt,
-                                    progress: item.progress
-                                )
+                            VideoButton(item: item.item) {
+                                VideoRowView(item: item.item, date: item.entry.watchedAt, progress: item.progress)
                             }
-                            .buttonStyle(PrefetchButtonStyle { app.prefetch(item.entry.videoId) })
                             .swipeActions(edge: .trailing) {
-                                Button("Remove", role: .destructive) {
-                                    model.remove(item)
-                                }
+                                Button("Remove", role: .destructive) { model.remove(item) }
                             }
                             .contextMenu {
-                                if let cid = item.entry.channelId, ChannelID.isValid(cid) {
-                                    Button {
-                                        path.append(.channel(.id(cid), name: item.entry.channelName))
-                                    } label: {
-                                        Label("Open Channel", systemImage: "person.circle")
-                                    }
-                                }
-                                Button {
-                                    app.downloads.save(videoId: item.entry.videoId, title: item.entry.title,
-                                                       channelName: item.entry.channelName, channelId: item.entry.channelId,
-                                                       lengthSeconds: item.entry.lengthSeconds)
-                                } label: {
-                                    Label("Download", systemImage: "arrow.down.circle")
-                                }
-                                if let url = YouTubeURL.watchURL(videoId: item.entry.videoId) {
-                                    ShareLink(item: url) {
-                                        Label("Share Link", systemImage: "square.and.arrow.up")
-                                    }
-                                }
-                                Button("Remove from History", role: .destructive) {
-                                    model.remove(item)
-                                }
+                                VideoMenu(app: app, item: item.item, path: $path)
+                                Button("Remove from History", role: .destructive) { model.remove(item) }
                             }
                         }
                     }
@@ -127,34 +93,9 @@ struct HistoryView: View {
             .scrollDismissesKeyboard(.immediately)
             .simultaneousGesture(TapGesture().onEnded { filterFocused = false }, including: filterFocused ? .gesture : .subviews)
             .safeAreaInset(edge: .bottom) { filterControl }
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(action: onOpenSettings) {
-                        Image(systemName: "gearshape")
-                    }
-                    .accessibilityLabel("Settings")
-                }
-            }
-            .navigationDestination(for: SubscriptionDestination.self) { dest in
-                SubscriptionDestinationView(destination: dest, path: $path)
-            }
-            .overlay(alignment: .bottom) {
-                if model.recentlyRemoved != nil {
-                    HStack(spacing: 12) {
-                        Text("Removed from History")
-                            .font(.subheadline)
-                        Button("Undo") {
-                            model.undoRemove()
-                        }
-                        .font(.subheadline.weight(.semibold))
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .background(.regularMaterial, in: Capsule())
-                    .padding(.bottom, 16)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-            }
+            .toolbar { SettingsButton() }
+            .subscriptionDestinations(path: $path)
+            .banner(model.recentlyRemoved == nil ? nil : "Removed from History") { model.undoRemove() }
             .task { await model.reload() }
         }
     }

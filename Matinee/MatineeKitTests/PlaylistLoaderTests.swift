@@ -6,17 +6,16 @@ import Testing
 @MainActor private final class TestPlaylistPlayer: PlaylistPlayer {
     var ids: [String] = []
     var token = 0
-    static func playlistItem(_ row: PlaylistRow) -> String { row.id }
-    func open(_ items: [String], start: Int, title: String?) -> Int {
-        ids = items
+    func open(_ items: [PlaybackItem], start: Int, title: String?) -> Int {
+        ids = items.map(\.videoId)
         token += 1
         return token
     }
-    func appendToQueue(_ items: [String], token: Int) {
-        if isCurrentQueue(token) { ids += items }
+    func appendToQueue(_ items: [PlaybackItem], token: Int) {
+        if isCurrentQueue(token) { ids += items.map(\.videoId) }
     }
     func isCurrentQueue(_ token: Int) -> Bool { self.token == token }
-    func adoptQueue(_ items: [String], at index: Int, title: String, token: Int) -> Int? {
+    func adoptQueue(_ items: [PlaybackItem], at index: Int, title: String, token: Int) -> Int? {
         guard isCurrentQueue(token) else { return nil }
         return open(items, start: index, title: title)
     }
@@ -27,7 +26,7 @@ import Testing
     private let pipes: WorkerPipes
     private let worker: WorkerClient
     private let player = TestPlaylistPlayer()
-    private let model: PlaylistLoader<TestPlaylistPlayer>
+    private let model: PlaylistLoader
 
     init() throws {
         let pipes = WorkerPipes()

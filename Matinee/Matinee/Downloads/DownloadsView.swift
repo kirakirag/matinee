@@ -73,8 +73,9 @@ struct DownloadsView: View {
     private func activate(_ d: Download) {
         switch d.state {
         case .done:
-            player?.open(.init(videoId: d.videoId, title: d.title, channelName: d.channelName, channelId: d.channelId,
-                               lengthSeconds: d.lengthSeconds, publishedAt: nil, thumbnailURL: thumbnail(d.videoId)))
+            var item = d.item
+            item.thumbnailURL = thumbnail(d.videoId)
+            player?.open(item)
         case .failed:
             manager.retry(d.videoId)
         case .queued, .downloading:
@@ -92,16 +93,10 @@ private struct DownloadRow: View {
     let thumbnail: URL?
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Thumbnail(videoId: download.videoId, url: thumbnail, channelId: download.channelId).frame(width: 120)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(download.title.isEmpty ? download.videoId : download.title).font(.body.weight(.medium)).lineLimit(2)
-                Text(download.channelName).foregroundStyle(.secondary).lineLimit(1)
-                status.font(.caption)
-            }
-        }
-        .padding(.vertical, 3)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        var item = download.item
+        item.displayTitle = download.shownTitle
+        item.thumbnailURL = thumbnail
+        return VideoRow(item: item) { status.font(.caption) }
     }
 
     @ViewBuilder private var status: some View {

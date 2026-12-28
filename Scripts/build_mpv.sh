@@ -68,7 +68,8 @@ manifest=$(find "$moltenvk/" -name MoltenVK_icd.json | head -1)
 [ -n "$manifest" ] || { echo "No MoltenVK_icd.json under $moltenvk." >&2; exit 1; }
 MPV_LIB="$PREFIX/lib/libmpv.2.dylib" EXTRA_LIBS="$moltenvk/lib/libMoltenVK.dylib" Scripts/bundle_mpv.sh
 mkdir -p "$BUNDLE/vulkan"
-cp "$manifest" "$BUNDLE/vulkan/MoltenVK_icd.json"   # the app writes a copy with the bundled library's path
+# The Vulkan loader resolves the library's path from the manifest's folder.
+sed 's#"library_path": "[^"]*"#"library_path": "../lib/libMoltenVK.dylib"#' "$manifest" > "$BUNDLE/vulkan/MoltenVK_icd.json"
 # Tells the app this libmpv can draw into its view (MPVPlayer.usesMetal).
 echo "mpv $MPV_VERSION + $(ls Scripts/mpv | tr '\n' ' ')" > "$BUNDLE/macvk-wid"
 echo "Patched libmpv $MPV_VERSION and MoltenVK bundled. Now run Scripts/bundle_ffmpeg.sh again."

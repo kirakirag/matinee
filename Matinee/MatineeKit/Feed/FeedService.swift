@@ -4,11 +4,6 @@ public struct FeedRefreshResult: Sendable, Equatable {
     public var updated: Int
     /// Channel ids that could not be refreshed, sorted.
     public var failed: [String]
-
-    public init(updated: Int, failed: [String]) {
-        self.updated = updated
-        self.failed = failed
-    }
 }
 
 /// Refreshes the cached feed from each channel's public RSS feed.
@@ -19,10 +14,6 @@ public struct FeedService: Sendable {
     public struct Validators: Sendable, Equatable {
         public var etag: String?
         public var lastModified: String?
-        public init(etag: String?, lastModified: String?) {
-            self.etag = etag
-            self.lastModified = lastModified
-        }
     }
 
     public enum FetchResult: Sendable {

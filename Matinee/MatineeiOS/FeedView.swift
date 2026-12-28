@@ -16,11 +16,8 @@ struct SubscriptionsView: View {
     @Bindable var model: FeedModel
     @Bindable var subscriptions: Subscriptions
     @Binding var path: [SubscriptionDestination]
-    let onOpenVideo: (FeedRow) -> Void
-    let onOpenSettings: () -> Void
 
     @Environment(AppState.self) private var app
-    @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var mode: Mode = .videos
     @State private var didPrefetchTop = false
 
@@ -45,16 +42,9 @@ struct SubscriptionsView: View {
                     .pickerStyle(.segmented)
                     .frame(maxWidth: 210)
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(action: onOpenSettings) {
-                        Image(systemName: "gearshape")
-                    }
-                    .accessibilityLabel("Settings")
-                }
+                SettingsButton()
             }
-            .navigationDestination(for: SubscriptionDestination.self) { dest in
-                SubscriptionDestinationView(destination: dest, path: $path)
-            }
+            .subscriptionDestinations(path: $path)
             .task {
                 async let subs: Void = subscriptions.load()
                 async let feed: Void = model.load()
@@ -90,13 +80,7 @@ struct SubscriptionsView: View {
             if model.isRefreshing || !model.isLoaded {
                 pullable(ProgressView("Loading feed…"))
             } else if let failed = model.lastResult?.failed, !failed.isEmpty {
-                ContentUnavailableView {
-                    Label("Couldn't refresh feed", systemImage: "exclamationmark.triangle")
-                } description: {
-                    Text("Check your connection and try again.")
-                } actions: {
-                    Button("Try Again") { Task { await model.refresh() } }
-                }
+                RetryPage(title: "Couldn't refresh feed", message: "Check your connection and try again.") { await model.refresh() }
             } else {
                 pullable(ContentUnavailableView(
                     "No videos yet",
@@ -104,47 +88,17 @@ struct SubscriptionsView: View {
                     description: Text("Pull down to refresh.")
                 ))
             }
-        } else if sizeClass == .regular {
-            ScrollView {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 290, maximum: 420), spacing: 18)], spacing: 22) {
-                    ForEach(model.rows) { row in
-                        Button { onOpenVideo(row) } label: {
-                            VideoCardView(
-                                videoId: row.video.videoId,
-                                title: row.title,
-                                channelName: row.video.channelName,
-                                channelId: row.video.channelId,
-                                thumbnailURL: row.thumbnail,
-                                publishedAt: row.video.publishedAt,
-                                views: row.video.views,
-                                progress: row.progress
-                            )
-                        }
-                        .buttonStyle(PrefetchButtonStyle { app.prefetch(row.video.videoId) })
-                        .contextMenu { videoContextMenu(row) }
+        } else {
+            VideoCollection(rows: model.rows, refresh: { await model.refresh() }) { row, card in
+                VideoButton(item: row.item) {
+                    if card {
+                        VideoCardView(item: row.item, progress: row.progress)
+                    } else {
+                        VideoRowView(item: row.item, date: row.video.publishedAt, progress: row.progress)
                     }
                 }
-                .padding()
+                .contextMenu { VideoMenu(app: app, item: row.item, path: $path, qualities: true) }
             }
-            .refreshable { await model.refresh() }
-        } else {
-            List(model.rows) { row in
-                Button { onOpenVideo(row) } label: {
-                    VideoRowView(
-                        videoId: row.video.videoId,
-                        title: row.title,
-                        channelName: row.video.channelName,
-                        channelId: row.video.channelId,
-                        thumbnailURL: row.thumbnail,
-                        publishedAt: row.video.publishedAt,
-                        progress: row.progress
-                    )
-                }
-                .buttonStyle(PrefetchButtonStyle { app.prefetch(row.video.videoId) })
-                .contextMenu { videoContextMenu(row) }
-            }
-            .listStyle(.plain)
-            .refreshable { await model.refresh() }
         }
     }
 
@@ -163,7 +117,7 @@ struct SubscriptionsView: View {
                         path.append(.channel(.id(channel.id), name: channel.name))
                     } label: {
                         HStack(spacing: 12) {
-                            ChannelAvatarView(url: channel.thumbnailURL, name: channel.name, size: 40)
+                            Avatar(url: channel.thumbnailURL, name: channel.name, size: 40)
                             Text(channel.name)
                                 .font(.body.weight(.medium))
                                 .foregroundStyle(.primary)
@@ -186,35 +140,6 @@ struct SubscriptionsView: View {
             }
             .listStyle(.plain)
             .refreshable { await subscriptions.load() }
-        }
-    }
-
-    @ViewBuilder
-    private func videoContextMenu(_ row: FeedRow) -> some View {
-        Button {
-            path.append(.channel(.id(row.video.channelId), name: row.video.channelName))
-        } label: {
-            Label("Open Channel", systemImage: "person.circle")
-        }
-        Menu {
-            Button("Best") {
-                app.downloads.save(videoId: row.video.videoId, title: row.video.title,
-                                   channelName: row.video.channelName, channelId: row.video.channelId, lengthSeconds: nil)
-            }
-            ForEach([1080, 720, 480], id: \.self) { h in
-                Button("\(h)p") {
-                    app.downloads.save(videoId: row.video.videoId, title: row.video.title,
-                                       channelName: row.video.channelName, channelId: row.video.channelId,
-                                       lengthSeconds: nil, maxHeight: h)
-                }
-            }
-        } label: {
-            Label("Download", systemImage: "arrow.down.circle")
-        }
-        if let url = YouTubeURL.watchURL(videoId: row.video.videoId) {
-            ShareLink(item: url) {
-                Label("Share Link", systemImage: "square.and.arrow.up")
-            }
         }
     }
 }

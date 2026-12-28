@@ -53,7 +53,8 @@ import Observation
     }
 
     /// Queues the video. Already saved or on its way: nothing happens; failed before: tried again.
-    func save(videoId: String, title: String, channelName: String, channelId: String?, lengthSeconds: Int?) {
+    func save(_ item: PlaybackItem) {
+        let videoId = item.videoId
         guard VideoID.isValid(videoId) else { return }
         if let existing = items.first(where: { $0.videoId == videoId }) {
             switch existing.state {
@@ -66,11 +67,10 @@ import Observation
             }
             return
         }
-        let d = Download(videoId: videoId, title: title, channelName: channelName, channelId: channelId,
-                         lengthSeconds: lengthSeconds, state: .queued, bytes: nil, addedAt: .now)
+        let d = Download(item)
         items.insert(d, at: 0)
         try? store.upsertDownload(d)
-        onNotice?("Saving “\(title.isEmpty ? videoId : title)” for offline")
+        onNotice?("Saving “\(d.shownTitle)” for offline")
         startNext()
     }
 
@@ -105,7 +105,7 @@ import Observation
     func watched(_ videoId: String) {
         guard let d = items.first(where: { $0.videoId == videoId }), d.state == .done else { return }
         guard delete(videoId) else { return }
-        onNotice?("Deleted watched “\(d.title.isEmpty ? videoId : d.title)” from Downloads")
+        onNotice?("Deleted watched “\(d.shownTitle)” from Downloads")
     }
 
     private func startNext() {
@@ -120,7 +120,7 @@ import Observation
         let videoId = item.videoId
         update(videoId) { $0.state = .downloading }
         let worker = worker, directory = directory
-        let quality = UserDefaults.standard.integer(forKey: "defaultQuality")   // Settings' default; 0 is Best
+        let quality = PlaybackItem.defaultMaxHeight
         let report: @Sendable (DownloadProgress) -> Void = { [weak self] value in
             Task { @MainActor in
                 guard let self, self.running[videoId] != nil,
@@ -131,7 +131,7 @@ import Observation
         running[videoId] = Task {
             do {
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                let result = try await worker.download(videoId, to: directory, maxHeight: quality > 0 ? quality : nil,
+                let result = try await worker.download(videoId, to: directory, maxHeight: quality,
                                                        progress: report)
                 try Task.checkCancellation()
                 let file = directory.appending(path: "\(videoId).mp4")

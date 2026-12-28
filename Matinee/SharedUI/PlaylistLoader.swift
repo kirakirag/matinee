@@ -2,37 +2,24 @@ import Foundation
 import MatineeKit
 import Observation
 
-struct PlaylistRow: Identifiable, Equatable {
-    let entry: ListedEntry
-    /// DeArrow's title when enabled and available, else the listing's.
-    let title: String
-    /// DeArrow's thumbnail when enabled and available; nil shows the placeholder.
-    let thumbnail: URL?
-    let progress: Double?
-    var id: String { entry.id }
-}
-
-/// The two players use their own item types but share queue and paging semantics.
 @MainActor protocol PlaylistPlayer: AnyObject {
-    associatedtype Item
-    static func playlistItem(_ row: PlaylistRow) -> Item
-    func open(_ items: [Item], start: Int, title: String?) -> Int
-    func appendToQueue(_ items: [Item], token: Int)
+    func open(_ items: [PlaybackItem], start: Int, title: String?) -> Int
+    func appendToQueue(_ items: [PlaybackItem], token: Int)
     func isCurrentQueue(_ token: Int) -> Bool
-    func adoptQueue(_ items: [Item], at index: Int, title: String, token: Int) -> Int?
+    func adoptQueue(_ items: [PlaybackItem], at index: Int, title: String, token: Int) -> Int?
 }
 
 extension PlaylistPlayer {
     // Only the Mac player looks for a matching playlist after starting an individual video.
-    func adoptQueue(_ items: [Item], at index: Int, title: String, token: Int) -> Int? { nil }
+    func adoptQueue(_ items: [PlaybackItem], at index: Int, title: String, token: Int) -> Int? { nil }
 }
 
 /// Show the first page immediately, then keep filling the list and any queue started from it.
 @MainActor @Observable
-final class PlaylistLoader<Player: PlaylistPlayer> {
+final class PlaylistLoader {
     private(set) var title: String?
     private(set) var channel: String?
-    private(set) var rows: [PlaylistRow] = []
+    private(set) var rows: [EntryRow] = []
     private(set) var error: String?
     private(set) var isLoading = false
     /// True once every page has arrived.
@@ -51,7 +38,7 @@ final class PlaylistLoader<Player: PlaylistPlayer> {
     private var task: Task<Void, Never>?
     private var wantsPages = false
     private var openedAt = Date.now
-    private weak var player: Player?
+    private weak var player: (any PlaylistPlayer)?
     private var queueToken: Int?
     private var queuedIDs: Set<String> = []
     private var pendingAttach: (videoId: String, token: Int)?
@@ -70,15 +57,15 @@ final class PlaylistLoader<Player: PlaylistPlayer> {
         self.title = title
     }
 
-    func play(from videoId: String, in player: Player) {
+    func play(from videoId: String, in player: any PlaylistPlayer) {
         guard let start = rows.firstIndex(where: { $0.id == videoId }) else { return }
         self.player = player
         queuedIDs = Set(rows.map(\.id))
-        queueToken = player.open(rows.map { Player.playlistItem($0) }, start: start, title: title)
+        queueToken = player.open(rows.map(\.item), start: start, title: title)
     }
 
     /// The Mac may have started a single video before learning which playlist contains it.
-    func attach(videoId: String, player: Player, token: Int) {
+    func attach(videoId: String, player: any PlaylistPlayer, token: Int) {
         self.player = player
         pendingAttach = (videoId, token)
         attached = true
@@ -125,15 +112,7 @@ final class PlaylistLoader<Player: PlaylistPlayer> {
 
     /// Recomputes rows after new data or a DeArrow settings change.
     func rebuild() {
-        let defaults = UserDefaults.standard
-        let useTitles = defaults.object(forKey: "dearrowTitles") as? Bool ?? true
-        let useThumbnails = defaults.object(forKey: "dearrowThumbnails") as? Bool ?? true
-        rows = entries.map { e in
-            let b = branding[e.id]
-            return PlaylistRow(entry: e, title: (useTitles ? b?.title : nil) ?? e.title,
-                               thumbnail: useThumbnails ? b?.thumbnailTime.flatMap { DeArrow.thumbnailURL(videoId: e.id, time: $0) } : nil,
-                               progress: progress[e.id])
-        }
+        rows = EntryRow.make(entries, branding: branding, progress: progress)
     }
 
     private func run() async {
@@ -151,8 +130,7 @@ final class PlaylistLoader<Player: PlaylistPlayer> {
                 received(new)
                 finished = !pager.canLoadMore
                 touch(count: finished ? entries.count : nil)
-                let store = store
-                let saved = await Task.detached { (try? store.progress()) ?? [:] }.value
+                let saved = await store.watched()
                 try Task.checkCancellation()
                 progress = saved
                 rebuild()
@@ -169,7 +147,7 @@ final class PlaylistLoader<Player: PlaylistPlayer> {
             // The worker discards a cursor on failure. Retry with a fresh listing.
             pager.cancel()
             firstPageDone = false
-            self.error = Self.message(for: error)
+            self.error = PlaybackFailure.describe(error, as: "Couldn't load the playlist")
         }
     }
 
@@ -180,11 +158,11 @@ final class PlaylistLoader<Player: PlaylistPlayer> {
         if let player, let queueToken, queueIsCurrent {
             // A refresh replaces the displayed rows, but must never duplicate the playing queue.
             let extra = rows.suffix(videos.count).filter { queuedIDs.insert($0.id).inserted }
-            if !extra.isEmpty { player.appendToQueue(extra.map { Player.playlistItem($0) }, token: queueToken) }
+            if !extra.isEmpty { player.appendToQueue(extra.map(\.item), token: queueToken) }
         }
         if let a = pendingAttach, let index = rows.firstIndex(where: { $0.id == a.videoId }) {
             pendingAttach = nil
-            guard let token = player?.adoptQueue(rows.map { Player.playlistItem($0) }, at: index, title: title ?? "", token: a.token)
+            guard let token = player?.adoptQueue(rows.map(\.item), at: index, title: title ?? "", token: a.token)
             else { wantsPages = false; return }
             queuedIDs = Set(rows.map(\.id))
             queueToken = token
@@ -203,15 +181,5 @@ final class PlaylistLoader<Player: PlaylistPlayer> {
         // Both pages describe a single open. A late count must not revive a deleted recent.
         let playlist = RecentPlaylist(id: id, title: title ?? id, channelName: channel, videoCount: count, openedAt: openedAt)
         try? store.touchPlaylist(playlist)
-    }
-
-    private static func message(for error: any Error) -> String {
-        let failure = PlaybackFailure.classify(error)
-        switch failure {
-        case .network, .timedOut: return "Couldn't load the playlist: \(failure.message)"
-        default:
-            if case .failed(let message)? = error as? WorkerError { return "Couldn't load the playlist: \(message.prefix(200))" }
-            return "Couldn't load the playlist: \(failure.message)"
-        }
     }
 }

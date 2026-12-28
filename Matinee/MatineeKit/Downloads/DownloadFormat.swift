@@ -2,7 +2,7 @@ import Foundation
 
 /// How a download's progress reads: "45% · 120 MB of 260 MB · 4.2 MB/s · 32 sec left".
 public enum DownloadFormat {
-    public static func bytes(_ n: Int) -> String {
+    public static func bytes(_ n: some BinaryInteger) -> String {
         ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file)
     }
 

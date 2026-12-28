@@ -1,5 +1,4 @@
 import MatineeKit
-import MLX
 import SwiftUI
 import UIKit
 
@@ -63,8 +62,7 @@ struct MatineeiOSApp: App {
             }
             .task {
                 #if DEBUG
-                MLXSelfTest.runIfRequested()
-                await ModelSelfTest.runIfRequested()
+                if ModelSelfTest.isRequested { await ModelSelfTest.run(LocalModels()) }
                 #endif
                 await WorkerSelfTest.runIfRequested()
                 if appState == nil && startupError == nil {
@@ -91,70 +89,20 @@ private struct RootTabView: View {
     var body: some View {
         TabView(selection: $app.selectedTab) {
             Tab("Subscriptions", systemImage: "play.square.stack", value: .subscriptions) {
-                SubscriptionsView(
-                    model: app.feed,
-                    subscriptions: app.subscriptions,
-                    path: $app.subscriptionsPath,
-                    onOpenVideo: { row in
-                        app.player.open(.init(
-                            videoId: row.video.videoId,
-                            title: row.video.title,
-                            channelName: row.video.channelName,
-                            channelId: row.video.channelId,
-                            lengthSeconds: nil,
-                            publishedAt: row.video.publishedAt,
-                            displayTitle: row.title,
-                            thumbnailURL: row.thumbnail
-                        ))
-                    },
-                    onOpenSettings: { app.showSettings = true }
-                )
+                SubscriptionsView(model: app.feed, subscriptions: app.subscriptions, path: $app.subscriptionsPath)
             }
-
             Tab("For You", systemImage: "sparkles", value: .forYou) {
-                ForYouView(
-                    model: app.forYou,
-                    path: $app.forYouPath,
-                    onOpenSettings: { app.showSettings = true }
-                )
+                ForYouView(model: app.forYou, path: $app.forYouPath)
             }
-
             Tab("History", systemImage: "clock", value: .history) {
-                HistoryView(
-                    model: app.history,
-                    path: $app.historyPath,
-                    onOpenVideo: { item in
-                        let e = item.entry
-                        app.player.open(.init(
-                            videoId: e.videoId,
-                            title: e.title,
-                            channelName: e.channelName,
-                            channelId: e.channelId,
-                            lengthSeconds: e.lengthSeconds,
-                            publishedAt: e.publishedAt,
-                            displayTitle: item.title,
-                            thumbnailURL: item.thumbnail
-                        ))
-                    },
-                    onOpenSettings: { app.showSettings = true }
-                )
+                HistoryView(model: app.history, path: $app.historyPath)
             }
-
             Tab("Downloads", systemImage: "arrow.down.circle", value: .downloads) {
-                DownloadsView(
-                    manager: app.downloads,
-                    path: $app.downloadsPath,
-                    onOpenSettings: { app.showSettings = true }
-                )
+                DownloadsView(manager: app.downloads, path: $app.downloadsPath)
             }
             .badge(app.downloads.activeCount)
-
             Tab("Search", systemImage: "magnifyingglass", value: .search, role: .search) {
-                SearchView(
-                    model: app.search,
-                    path: $app.searchPath,
-                    onOpenSettings: { app.showSettings = true }
-                )
+                SearchView(model: app.search, path: $app.searchPath)
             }
         }
         .tabBarMinimizeBehavior(.onScrollDown)
@@ -181,31 +129,6 @@ private struct RootTabView: View {
         }
     }
 }
-
-#if DEBUG
-import os
-
-/// `-mlxtest YES`: checks whether MLX executes on the current runtime (iOS Simulator vs device) and exits.
-enum MLXSelfTest {
-    static func runIfRequested() {
-        guard UserDefaults.standard.bool(forKey: "mlxtest") else { return }
-        #if targetEnvironment(simulator)
-        let availMB = os_proc_available_memory() / (1 << 20)
-        print("mlxtest simulator=true supported=false availMB=\(availMB) reason=mlx::core::metal::Device::Device() aborts in iOS Simulator")
-        #else
-        let dev = Device.defaultDevice()
-        let info = GPU.deviceInfo()
-        let a = MLXArray([1.0, 2.0, 3.0, 4.0] as [Float])
-        let b = a * 2.0 + 1.0
-        eval(b)
-        let availMB = os_proc_available_memory() / (1 << 20)
-        print("mlxtest simulator=false device=\(dev) maxRecommendedMB=\(info.maxRecommendedWorkingSetSize / (1 << 20)) memMB=\(info.memorySize / (1 << 20)) availMB=\(availMB) result=\(b.asArray(Float.self))")
-        #endif
-        fflush(stdout)
-        exit(0)
-    }
-}
-#endif
 
 /// `-workerselftest <video id>`: resolves the video's HLS stream and runs a search through the embedded worker,
 /// printing the replies and timings, then exits. `-workerselftest offline` checks the packaged runtime alone.

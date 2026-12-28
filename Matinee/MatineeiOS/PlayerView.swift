@@ -149,20 +149,10 @@ struct PlayerView: View {
         .onAppear { scheduleHide() }
         .onDisappear { hideTask?.cancel() }
         .onChange(of: controller.isPaused) {
-            if controller.isPaused {
-                showControls = true
-                hideTask?.cancel()
-            } else {
-                scheduleHide()
-            }
+            keepControls(controller.isPaused)
         }
         .onChange(of: controller.phase) {
-            if controller.phase == .playing {
-                scheduleHide()
-            } else {
-                showControls = true
-                hideTask?.cancel()
-            }
+            keepControls(controller.phase != .playing)
         }
         .onChange(of: scenePhase) { _, phase in
             controller.handleScenePhaseChanged(toBackground: phase == .background)
@@ -232,7 +222,7 @@ struct PlayerView: View {
                         HStack(spacing: 6) {
                             Text(channel)
                                 .lineLimit(1)
-                            if let info = controller.queueInfo {
+                            if let info = controller.queue.info {
                                 Text("\(info.position + 1) of \(info.count)")
                                     .monospacedDigit()
                             }
@@ -260,23 +250,9 @@ struct PlayerView: View {
     private var centerArea: some View {
         switch controller.phase {
         case .resolving:
-            VStack(spacing: 12) {
-                ProgressView()
-                    .tint(.white)
-                    .controlSize(.large)
-                Text("Loading video…")
-                    .font(.subheadline)
-                    .foregroundStyle(.white.opacity(0.85))
-            }
+            loadingStatus("Loading video…")
         case .waiting(let seconds):
-            VStack(spacing: 12) {
-                ProgressView()
-                    .tint(.white)
-                    .controlSize(.large)
-                Text("Starting in \(seconds)s…")
-                    .font(.subheadline)
-                    .foregroundStyle(.white.opacity(0.85))
-            }
+            loadingStatus("Starting in \(seconds)s…")
         case .failed(let failure):
             VStack(spacing: 14) {
                 Image(systemName: "exclamationmark.triangle")
@@ -292,73 +268,54 @@ struct PlayerView: View {
             }
         case .loading, .playing, .idle:
             HStack(spacing: 32) {
-                if controller.queueInfo != nil {
-                    Button {
-                        controller.playPrevious()
-                        scheduleHide()
-                    } label: {
-                        Image(systemName: "backward.end.fill")
-                            .font(.title2)
-                            .frame(width: 44, height: 44)
-                            .opacity(controller.hasPrevious ? 1 : 0.35)
-                    }
-                    .disabled(!controller.hasPrevious)
-                    .accessibilityLabel("Previous video")
+                if controller.queue.info != nil {
+                    control("Previous video", "backward.end.fill", enabled: controller.queue.hasPrevious) { controller.playPrevious() }
                 }
-
-                Button {
-                    controller.seek(by: -10)
-                    scheduleHide()
-                } label: {
-                    Image(systemName: "gobackward.10")
-                        .font(.system(size: 30, weight: .medium))
-                        .frame(width: 50, height: 50)
-                }
-                .accessibilityLabel("Back 10 seconds")
-
+                control("Back 10 seconds", "gobackward.10", font: .system(size: 30, weight: .medium), size: 50) { controller.seek(by: -10) }
                 if controller.phase == .loading || controller.isBuffering {
                     ProgressView()
                         .tint(.white)
                         .controlSize(.large)
                         .frame(width: 64, height: 64)
                 } else {
-                    Button {
-                        controller.togglePlayPause()
-                        scheduleHide()
-                    } label: {
-                        Image(systemName: controller.isPaused ? "play.fill" : "pause.fill")
-                            .font(.system(size: 42, weight: .semibold))
-                            .frame(width: 64, height: 64)
-                    }
-                    .accessibilityLabel(controller.isPaused ? "Play" : "Pause")
+                    control(controller.isPaused ? "Play" : "Pause", controller.isPaused ? "play.fill" : "pause.fill",
+                            font: .system(size: 42, weight: .semibold), size: 64) { controller.togglePlayPause() }
                 }
-
-                Button {
-                    controller.seek(by: 10)
-                    scheduleHide()
-                } label: {
-                    Image(systemName: "goforward.10")
-                        .font(.system(size: 30, weight: .medium))
-                        .frame(width: 50, height: 50)
-                }
-                .accessibilityLabel("Forward 10 seconds")
-
-                if controller.queueInfo != nil {
-                    Button {
-                        controller.playNext()
-                        scheduleHide()
-                    } label: {
-                        Image(systemName: "forward.end.fill")
-                            .font(.title2)
-                            .frame(width: 44, height: 44)
-                            .opacity(controller.hasNext ? 1 : 0.35)
-                    }
-                    .disabled(!controller.hasNext)
-                    .accessibilityLabel("Next video")
+                control("Forward 10 seconds", "goforward.10", font: .system(size: 30, weight: .medium), size: 50) { controller.seek(by: 10) }
+                if controller.queue.info != nil {
+                    control("Next video", "forward.end.fill", enabled: controller.queue.hasNext) { controller.playNext() }
                 }
             }
             .foregroundStyle(.white)
         }
+    }
+
+    private func loadingStatus(_ text: String) -> some View {
+        VStack(spacing: 12) {
+            ProgressView().tint(.white).controlSize(.large)
+            Text(text).font(.subheadline).foregroundStyle(.white.opacity(0.85))
+        }
+    }
+
+    /// A button in the middle of the picture; using it keeps the controls up a while longer.
+    private func control(_ label: String, _ icon: String, font: Font = .title2, size: CGFloat = 44, enabled: Bool = true,
+                         action: @escaping () -> Void) -> some View {
+        Button {
+            action()
+            scheduleHide()
+        } label: {
+            Image(systemName: icon).font(font).frame(width: size, height: size).opacity(enabled ? 1 : 0.35)
+        }
+        .disabled(!enabled)
+        .accessibilityLabel(label)
+    }
+
+    private func barButton(_ label: String, _ icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon).font(.title3).frame(width: 44, height: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
     }
 
     private var bottomBar: some View {
@@ -410,31 +367,13 @@ struct PlayerView: View {
                 }
                 .accessibilityLabel("Playback speed")
 
-                Button {
+                barButton("Quality, subtitles, and audio", "slider.horizontal.3") {
                     hideTask?.cancel()
                     showTracksSheet = true
-                } label: {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.title3)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Quality, subtitles, and audio")
-
                 if controller.isPiPSupported && controller.isPiPPossible {
-                    Button {
-                        controller.togglePiP()
-                    } label: {
-                        Image(systemName: controller.isPiPActive ? "pip.exit" : "pip.enter")
-                            .font(.title3)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Picture in Picture")
+                    barButton("Picture in Picture", controller.isPiPActive ? "pip.exit" : "pip.enter") { controller.togglePiP() }
                 }
-
                 AirPlayButton()
                     .frame(width: 44, height: 44)
             }
@@ -465,6 +404,12 @@ struct PlayerView: View {
         } else {
             hideTask?.cancel()
         }
+    }
+
+    private func keepControls(_ keep: Bool) {
+        guard keep else { return scheduleHide() }
+        showControls = true
+        hideTask?.cancel()
     }
 
     private func scheduleHide() {

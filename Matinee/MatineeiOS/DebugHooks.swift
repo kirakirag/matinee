@@ -33,21 +33,12 @@ import MatineeKit
         }
         if let videoId = defaults.string(forKey: "debugDownload"), VideoID.isValid(videoId) {
             let height = defaults.integer(forKey: "debugDownloadHeight")
-            app.downloads.save(videoId: videoId, title: "", channelName: "", channelId: nil, lengthSeconds: nil,
-                               maxHeight: height > 0 ? height : nil)
+            app.downloads.save(PlaybackItem(videoId: videoId), maxHeight: height > 0 ? height : nil)
             app.selectedTab = .downloads
         }
         if let videoId = defaults.string(forKey: "debugPlay"), VideoID.isValid(videoId) {
             let start = defaults.string(forKey: "debugStart").flatMap(Double.init)
-            app.player.open(.init(
-                videoId: videoId,
-                title: "",
-                channelName: "",
-                channelId: nil,
-                lengthSeconds: nil,
-                publishedAt: nil,
-                startAt: start
-            ))
+            app.player.open(PlaybackItem(videoId: videoId, startAt: start))
         }
     }
 }

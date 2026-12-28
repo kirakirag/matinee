@@ -38,6 +38,7 @@ struct MatineeApp: App {
     @State private var subscriptions: Subscriptions?
     /// For You; its related lists are cached and shared with Up next.
     @State private var forYou: ForYouModel?
+    @State private var idleRanking: IdleRanking?
     /// "Local AI ranking"'s two models, for For You and Settings.
     @State private var localModels: LocalModels
     /// Offline diagnostics leave the keychain and AirPods alone.
@@ -119,10 +120,7 @@ struct MatineeApp: App {
             player?.loadMoreComments = { cursor in try await listWorker.moreComments(cursor: cursor, n: 20) }
             player?.loadReplies = { cursor, id in try await listWorker.replies(cursor: cursor, of: id, n: 10) }
         }
-        player?.onSaveOffline = { [weak downloads] item in
-            downloads?.save(videoId: item.videoId, title: item.title, channelName: item.channelName,
-                            channelId: item.channelId, lengthSeconds: item.lengthSeconds)
-        }
+        player?.onSaveOffline = { [weak downloads] in downloads?.save($0) }
         player?.onWatched = { [weak downloads] in downloads?.watched($0) }
         downloads?.playing = { [weak player] in player?.item?.videoId }
         player?.onOpenChannel = { [weak nav] ref, name in nav?.push(.channel(ref, name: name)) }
@@ -152,13 +150,13 @@ struct MatineeApp: App {
         }
         let localModels = LocalModels()
         forYou?.localModels = localModels
-        forYou?.rankingText.describe = { try await listWorker.descriptions(of: $0) }
+        if !diagnostic { forYou?.rankingText.describe = { try await listWorker.descriptions(of: $0) } }
         localModels.onReady = { [weak forYou] in forYou?.localModelsChanged() }
         forYou?.isPlaying = { [weak player] in
             guard let player else { return false }
             return player.phase == .resolving || player.phase == .loading || (player.phase == .playing && !player.isPaused)
         }
-        if !diagnostic, !ModelSelfTest.isRequested { forYou?.startBackgroundRanking() }
+        _idleRanking = State(initialValue: forYou.map { IdleRanking($0, inBackground: !diagnostic && !ModelSelfTest.isRequested) })
         if !diagnostic, LocalModels.isEnabled, !ModelSelfTest.isRequested { localModels.download() }
         _localModels = State(initialValue: localModels)
         let headGestures = diagnostic ? nil : HeadGestureService()
@@ -214,9 +212,6 @@ struct MatineeApp: App {
                     if let id = WorkerSelfTest.requestedID { await WorkerSelfTest.run(id) }
                     if HeadGestureSelfTest.isRequested { HeadGestureSelfTest.run() }
                     if ModelSelfTest.isRequested { await ModelSelfTest.run(localModels) }
-                    #if DEBUG
-                    if sidebarProbeEnabled { await probeShots(nav) }
-                    #endif
                 }
         }
         .windowStyle(.hiddenTitleBar)
@@ -266,55 +261,3 @@ private struct WindowMinimumWidth: NSViewRepresentable {
         }
     }
 }
-
-// The sidebar layout probe captures the contents of the window. Keep it opt-in and out of releases.
-#if DEBUG
-let sidebarProbeEnabled = ProcessInfo.processInfo.environment["PROBE"] != nil
-
-@MainActor func probeShots(_ nav: Navigator) async {
-    try? await Task.sleep(for: .seconds(3))
-    guard let w = NSApp.windows.first(where: { $0.canBecomeMain }), let frame = w.contentView?.superview else { return }
-    w.makeKeyAndOrderFront(nil); NSApp.activate()
-    func shot(_ name: String) {
-        let rep = frame.bitmapImageRepForCachingDisplay(in: frame.bounds)!
-        frame.cacheDisplay(in: frame.bounds, to: rep)
-        print("PROBEIMG \(name) \(rep.representation(using: .png, properties: [:])!.base64EncodedString())")
-    }
-    func split(_ v: NSView) -> NSSplitView? {
-        if let s = v as? NSSplitView, s.delegate is NSSplitViewController { return s }
-        for c in v.subviews { if let s = split(c) { return s } }
-        return nil
-    }
-    func rows(_ tag: String) {
-        func walk(_ v: NSView) {
-            if let t = v as? NSTableView, t.numberOfRows > 0, "\(type(of: t))".contains("Outline") {
-                let r = t.convert(t.rect(ofRow: 0), to: nil)
-                print("PROBE \(tag) sidebar row0 top", frame.bounds.height - r.maxY)
-            }
-            v.subviews.forEach(walk)
-        }
-        walk(frame)
-        print("PROBE \(tag) system toggle hidden:", w.toolbar?.items.map { "\($0.itemIdentifier.rawValue.suffix(14))=\($0.isHidden)" } ?? [])
-    }
-    let t = w.toolbar?.items.first { $0.itemIdentifier.rawValue.hasSuffix(".toggleSidebar") }
-    print("PROBE t0 hidden", t?.isHidden as Any, "view", t?.view as Any)
-    try? await Task.sleep(for: .seconds(1))
-    let t2 = w.toolbar?.items.first { $0.itemIdentifier.rawValue.hasSuffix(".toggleSidebar") }
-    print("PROBE t1 hidden", t2?.isHidden as Any, "same", t === t2)
-    func buttons(_ v: NSView) { if "\(type(of: v))".contains("Button") || v is NSButton { print("PROBE btn", type(of: v), v.convert(v.bounds, to: nil)) }; v.subviews.forEach(buttons) }
-    buttons(frame)
-    guard let item = (split(frame)?.delegate as? NSSplitViewController)?.splitViewItems.first else { print("PROBE no split"); return }
-    item.isCollapsed = false
-    try? await Task.sleep(for: .seconds(1)); shot("open"); rows("window")
-    (split(frame)?.delegate as? NSSplitViewController)?.toggleSidebar(nil)
-    try? await Task.sleep(for: .seconds(1)); print("PROBE after toggle collapsed:", item.isCollapsed); shot("collapsed")
-    item.isCollapsed = true
-    w.toggleFullScreen(nil)
-    try? await Task.sleep(for: .seconds(3)); shot("fs-collapsed")
-    item.isCollapsed = false
-    try? await Task.sleep(for: .seconds(1)); shot("fs-open"); rows("fullscreen")
-    w.toggleFullScreen(nil)
-    try? await Task.sleep(for: .seconds(3))
-    NSApp.terminate(nil)
-}
-#endif

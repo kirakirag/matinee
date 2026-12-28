@@ -9,16 +9,8 @@ public struct DiscoveredSyncPeer: Sendable, Equatable, Identifiable {
     public let id: String
     public let name: String
     public let acceptsPairing: Bool
-    public let pairingPort: UInt16?
+    public var pairingPort: UInt16?
     public let endpoint: NWEndpoint
-
-    public init(id: String, name: String, acceptsPairing: Bool, pairingPort: UInt16? = nil, endpoint: NWEndpoint) {
-        self.id = id
-        self.name = name
-        self.acceptsPairing = acceptsPairing
-        self.pairingPort = pairingPort
-        self.endpoint = endpoint
-    }
 }
 
 /// Immutable snapshot of `SyncEngine`'s observable state pushed to UI wrappers.
@@ -27,9 +19,9 @@ public struct SyncEngineState: Sendable, Equatable {
     public var deviceName: String
     public var listeningPort: UInt16?
     public var pairingCode: String?
-    public var pairedDevices: [SyncDevice]
-    public var discoveredPeers: [DiscoveredSyncPeer]
-    public var isSyncing: Bool
+    public var pairedDevices: [SyncDevice] = []
+    public var discoveredPeers: [DiscoveredSyncPeer] = []
+    public var isSyncing: Bool = false
     public var lastSyncedAt: Date?
     public var lastStatus: String?
     public var lastError: String?
@@ -37,34 +29,6 @@ public struct SyncEngineState: Sendable, Equatable {
     public var pairingPort: UInt16?
     /// What the pairing QR code carries instead of `pairingCode`.
     public var pairingSecret: String?
-
-    public init(
-        deviceId: String,
-        deviceName: String,
-        listeningPort: UInt16? = nil,
-        pairingCode: String? = nil,
-        pairedDevices: [SyncDevice] = [],
-        discoveredPeers: [DiscoveredSyncPeer] = [],
-        isSyncing: Bool = false,
-        lastSyncedAt: Date? = nil,
-        lastStatus: String? = nil,
-        lastError: String? = nil,
-        pairingPort: UInt16? = nil,
-        pairingSecret: String? = nil
-    ) {
-        self.deviceId = deviceId
-        self.deviceName = deviceName
-        self.listeningPort = listeningPort
-        self.pairingCode = pairingCode
-        self.pairedDevices = pairedDevices
-        self.discoveredPeers = discoveredPeers
-        self.isSyncing = isSyncing
-        self.lastSyncedAt = lastSyncedAt
-        self.lastStatus = lastStatus
-        self.lastError = lastError
-        self.pairingPort = pairingPort
-        self.pairingSecret = pairingSecret
-    }
 }
 
 /// Bonjour + TLS-PSK device sync server and client (also supports direct host/port for Tailscale).
@@ -316,16 +280,9 @@ public final class SyncEngine: @unchecked Sendable {
                     throw SyncTransportError.unknownPeer
                 }
                 let (_, changes) = try store.mergeSync(with: mergedFromRemote)
-                let now = Date.now
-                updated.name = remoteName
-                updated.lastSyncedAt = now
                 if let rememberHost { updated.lastHost = rememberHost }
                 if let rememberPort { updated.lastPort = rememberPort }
-                upsertPeer(updated)
-                lastSyncedAt = now
-                lastStatus = changes.plainDescription
-                lastError = nil
-                emitState()
+                didSync(updated, name: remoteName, changes)
                 return changes
             }
             if !changes.isEmpty { onDidMerge?(changes) }
@@ -568,15 +525,10 @@ public final class SyncEngine: @unchecked Sendable {
                 guard case .service = result.endpoint,
                       case .bonjour(let txt) = result.metadata,
                       let id = txt["id"], !id.isEmpty, id != self.identity.id else { continue }
-                let name = txt["name"] ?? id
-                let acceptsPairing = txt["pair"] == "1"
-                let pPort = txt["pairPort"].flatMap(UInt16.init)
-                let peer = DiscoveredSyncPeer(id: id, name: name, acceptsPairing: acceptsPairing,
-                                              pairingPort: pPort, endpoint: result.endpoint)
+                let peer = DiscoveredSyncPeer(id: id, name: txt["name"] ?? id, acceptsPairing: txt["pair"] == "1",
+                                              pairingPort: txt["pairPort"].flatMap(UInt16.init), endpoint: result.endpoint)
                 found[id] = peer
-                if self.discovered[id] == nil {
-                    newlyReachable.append(peer)
-                }
+                if self.discovered[id] == nil { newlyReachable.append(peer) }
             }
             self.discovered = found
             self.emitState()
@@ -614,15 +566,7 @@ public final class SyncEngine: @unchecked Sendable {
                         }
                         do {
                             let (merged, changes) = try self.store.mergeSync(with: incoming)
-                            let now = Date.now
-                            var updated = peer
-                            updated.name = remoteName
-                            updated.lastSyncedAt = now
-                            self.upsertPeer(updated)
-                            self.lastSyncedAt = now
-                            self.lastStatus = changes.plainDescription
-                            self.lastError = nil
-                            self.emitState()
+                            self.didSync(peer, name: remoteName, changes)
                             if !changes.isEmpty { self.onDidMerge?(changes) }
                             Self.sendAndClose(.syncResult(deviceId: self.identity.id,
                                                           deviceName: self.identity.name,
@@ -687,6 +631,17 @@ public final class SyncEngine: @unchecked Sendable {
             }
         }
         connection.start(queue: queue)
+    }
+
+    private func didSync(_ peer: SyncDevice, name: String, _ changes: SyncChangeSummary) {
+        var updated = peer
+        updated.name = name
+        updated.lastSyncedAt = .now
+        upsertPeer(updated)
+        lastSyncedAt = updated.lastSyncedAt
+        lastStatus = changes.plainDescription
+        lastError = nil
+        emitState()
     }
 
     private func upsertPeer(_ device: SyncDevice) {

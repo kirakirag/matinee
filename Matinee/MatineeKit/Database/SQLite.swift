@@ -13,6 +13,16 @@ enum SQLValue {
     case text(String), int(Int), real(Double), vector([Float]), null
 }
 
+/// A Swift value that can be bound as it is; nil binds NULL.
+protocol SQLConvertible { var sql: SQLValue { get } }
+extension String: SQLConvertible { var sql: SQLValue { .text(self) } }
+extension Int: SQLConvertible { var sql: SQLValue { .int(self) } }
+extension Bool: SQLConvertible { var sql: SQLValue { .int(self ? 1 : 0) } }
+extension Double: SQLConvertible { var sql: SQLValue { .real(self) } }
+extension Date: SQLConvertible { var sql: SQLValue { .real(timeIntervalSince1970) } }
+extension [Float]: SQLConvertible { var sql: SQLValue { .vector(self) } }
+extension (any SQLConvertible)? { var sql: SQLValue { self?.sql ?? .null } }
+
 private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
 /// One SQLite connection. Not thread-safe on its own; `Store` serialises access.
@@ -51,11 +61,15 @@ final class SQLite {
         guard rc == SQLITE_OK else { throw error(rc) }
     }
 
-    func execute(_ sql: String, _ binds: [SQLValue] = []) throws {
-        try forEachRow(sql, binds) { _ in }
+    func execute(_ sql: String, _ values: (any SQLConvertible)?...) throws { try execute(sql, values.map(\.sql)) }
+
+    func query<T>(_ sql: String, _ values: (any SQLConvertible)?..., row: (Row) throws -> T) throws -> [T] {
+        try query(sql, values.map(\.sql), row: row)
     }
 
-    func query<T>(_ sql: String, _ binds: [SQLValue] = [], row: (Row) throws -> T) throws -> [T] {
+    func execute(_ sql: String, _ binds: [SQLValue]) throws { try forEachRow(sql, binds) { _ in } }
+
+    func query<T>(_ sql: String, _ binds: [SQLValue], row: (Row) throws -> T) throws -> [T] {
         var out: [T] = []
         try forEachRow(sql, binds) { out.append(try row($0)) }
         return out
@@ -133,6 +147,8 @@ final class SQLite {
         func text(_ i: Int32) -> String? { sqlite3_column_text(stmt, i).map { String(cString: $0) } }
         func int(_ i: Int32) -> Int? { isNull(i) ? nil : Int(sqlite3_column_int64(stmt, i)) }
         func real(_ i: Int32) -> Double? { isNull(i) ? nil : sqlite3_column_double(stmt, i) }
+        func bool(_ i: Int32) -> Bool? { int(i).map { $0 != 0 } }
+        func date(_ i: Int32) -> Date? { real(i).map(Date.init(timeIntervalSince1970:)) }
         /// Copy the SQLite-owned bytes directly into aligned storage before stepping to the next row.
         func vector(_ i: Int32) -> [Float]? {
             guard let bytes = sqlite3_column_blob(stmt, i) else { return nil }

@@ -1,18 +1,48 @@
-import AppKit
 import ImageIO
 import MatineeKit
 import SwiftUI
+
+#if os(macOS)
+import AppKit
+typealias PlatformImage = NSImage
+#else
+import UIKit
+typealias PlatformImage = UIImage
+#endif
+
+private extension Image {
+    init(platform image: PlatformImage) {
+        #if os(macOS)
+        self.init(nsImage: image)
+        #else
+        self.init(uiImage: image)
+        #endif
+    }
+}
+
+/// The placeholder's gray and a thumbnail's corners, as each system's lists have them.
+private enum Style {
+    #if os(macOS)
+    static let fill = HierarchicalShapeStyle.quaternary
+    static let cornerRadius: CGFloat = 5
+    #else
+    static let fill = Color(.secondarySystemFill)
+    static let cornerRadius: CGFloat = 8
+    #endif
+}
 
 /// Thumbnails and avatars from explicit URLs (for videos: DeArrow's, else YouTube's automatic mid-video frame; the
 /// uploader's designed thumbnail is never shown),
 /// cached on disk by URLCache and decoded images in memory, keyed by URL.
 /// Fetching and decoding happen off the main actor; the view shows a placeholder until the image is ready.
-final class ThumbnailLoader {
+@MainActor final class ThumbnailLoader {
     static let shared = ThumbnailLoader()
 
-    private let memory = NSCache<NSString, NSImage>()
+    private let memory = NSCache<NSString, PlatformImage>()
     /// URLs that failed this session (DeArrow renders on demand and can hang); not retried.
     private var failed: Set<URL> = []
+    /// Loads in flight, so a row and a prefetch asking for the same image share one fetch and decode.
+    private var loading: [NSString: Task<PlatformImage?, Never>] = [:]
     private let session: URLSession = {
         // Cached on disk, but no cookies (see PrivateHTTP).
         let config = PrivateHTTP.configuration(cache: URLCache(memoryCapacity: 16 << 20, diskCapacity: 200 << 20,
@@ -24,16 +54,32 @@ final class ThumbnailLoader {
     /// Decoded images are per size; the downloaded bytes are shared through the URL cache.
     private static func key(_ url: URL, _ maxPixelSize: Int) -> NSString { "\(maxPixelSize) \(url.absoluteString)" as NSString }
 
-    func cached(_ url: URL, maxPixelSize: Int) -> NSImage? {
-        memory.object(forKey: Self.key(url, maxPixelSize))
+    /// Puts the first of `urls` that loads in `image`, or nothing. False when none did.
+    @discardableResult
+    func show(_ urls: [URL], maxPixelSize: Int, in image: Binding<PlatformImage?>) async -> Bool {
+        for url in urls {
+            if let hit = memory.object(forKey: Self.key(url, maxPixelSize)) { image.wrappedValue = hit; return true }
+            let loaded = await load(url, maxPixelSize: maxPixelSize)
+            guard !Task.isCancelled else { return true }   // the row was reused for another video while loading
+            if let loaded { image.wrappedValue = loaded; return true }
+        }
+        image.wrappedValue = nil
+        return false
     }
 
-    /// Loads in flight, so a row and a prefetch asking for the same image share one fetch and decode.
-    private var loading: [NSString: Task<NSImage?, Never>] = [:]
+    /// Starts loading thumbnails the list is about to show, so scrolling doesn't reveal placeholders.
+    func prefetch(_ urls: [URL], maxPixelSize: Int = 480) {
+        for url in urls {
+            let key = Self.key(url, maxPixelSize)
+            guard memory.object(forKey: key) == nil, !failed.contains(url), loading[key] == nil else { continue }
+            Task { _ = await load(url, maxPixelSize: maxPixelSize) }
+        }
+    }
 
-    func load(_ url: URL, maxPixelSize: Int) async -> NSImage? {
-        if let hit = cached(url, maxPixelSize: maxPixelSize) { return hit }
+    private func load(_ url: URL, maxPixelSize: Int) async -> PlatformImage? {
         let key = Self.key(url, maxPixelSize)
+        if let hit = memory.object(forKey: key) { return hit }
+        guard !failed.contains(url) else { return nil }
         if let running = loading[key] { return await running.value }
         let task = Task { await fetch(url, maxPixelSize: maxPixelSize) }
         loading[key] = task
@@ -41,19 +87,10 @@ final class ThumbnailLoader {
         return await task.value
     }
 
-    /// Starts loading thumbnails the list is about to show, so scrolling doesn't reveal placeholders.
-    func prefetch(_ urls: [URL], maxPixelSize: Int = 480) {
-        for url in urls where cached(url, maxPixelSize: maxPixelSize) == nil && !failed.contains(url)
-            && loading[Self.key(url, maxPixelSize)] == nil {
-            Task { _ = await load(url, maxPixelSize: maxPixelSize) }
-        }
-    }
-
-    private func fetch(_ url: URL, maxPixelSize: Int) async -> NSImage? {
-        guard !failed.contains(url) else { return nil }
+    private func fetch(_ url: URL, maxPixelSize: Int) async -> PlatformImage? {
         let cg: CGImage?
         do {
-            cg = try await Self.fetchAndDecode(url, maxPixelSize: maxPixelSize, timeout: 5, session: session)
+            cg = try await Self.fetchAndDecode(url, maxPixelSize: maxPixelSize, session: session)
         } catch {
             // A cancelled load (the row was reused or scrolled away) or a connection problem says nothing
             // about the URL; only a timeout does (DeArrow can hang rendering a frame).
@@ -64,16 +101,19 @@ final class ThumbnailLoader {
             failed.insert(url)   // a bad HTTP status or an undecodable image
             return nil
         }
+        #if os(macOS)
         let image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        #else
+        let image = UIImage(cgImage: cg)
+        #endif
         memory.setObject(image, forKey: Self.key(url, maxPixelSize))
         return image
     }
 
     /// Nil for a bad status or undecodable data; throws the transport error otherwise.
-    @concurrent private static func fetchAndDecode(_ url: URL, maxPixelSize: Int, timeout: TimeInterval,
-                                                   session: URLSession) async throws -> CGImage? {
+    @concurrent private static func fetchAndDecode(_ url: URL, maxPixelSize: Int, session: URLSession) async throws -> CGImage? {
         var request = URLRequest(url: url)
-        request.timeoutInterval = timeout
+        request.timeoutInterval = 6
         let (data, response) = try await session.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
@@ -98,50 +138,42 @@ struct Thumbnail: View {
     var channelId: String?
     /// Longest side in pixels to decode: enough for a 120 pt row on a 3x display. Bigger views pass more.
     var maxPixelSize = 480
-    @State private var image: NSImage?
-    @State private var avatar: NSImage?
+    var cornerRadius = Style.cornerRadius
+    @State private var image: PlatformImage?
+    @State private var avatar: PlatformImage?
     @State private var imageVideoId: String?
 
     var body: some View {
         let avatarURL = channelId.flatMap { ChannelAvatars.shared.urls[$0] }
         Rectangle()
-            .fill(.quaternary)
+            .fill(Style.fill)
             .overlay {
                 if let image {
-                    Image(nsImage: image).resizable().aspectRatio(contentMode: .fill)
+                    Image(platform: image).resizable().aspectRatio(contentMode: .fill)
                 } else if let avatar {
                     // The avatar, round, over a blurred and darkened copy of itself.
                     GeometryReader { g in
-                        Image(nsImage: avatar).resizable().aspectRatio(contentMode: .fill)
+                        let diameter = g.size.height * 0.6
+                        Image(platform: avatar).resizable().aspectRatio(contentMode: .fill)
                             .frame(width: g.size.width, height: g.size.height)
                             .blur(radius: g.size.height / 6)
                             .overlay(.black.opacity(0.3))
-                        Image(nsImage: avatar).resizable().aspectRatio(contentMode: .fill)
-                            .frame(width: g.size.height * 0.6, height: g.size.height * 0.6)
+                        Image(platform: avatar).resizable().aspectRatio(contentMode: .fill)
+                            .frame(width: diameter, height: diameter)
                             .clipShape(.circle)
                             .position(x: g.size.width / 2, y: g.size.height / 2)
                     }
                 }
             }
             .aspectRatio(16 / 9, contentMode: .fit)
-            .clipShape(.rect(cornerRadius: 5))
+            .clipShape(.rect(cornerRadius: cornerRadius))
             .task(id: "\(videoId) \(url?.absoluteString ?? "") \(avatarURL?.absoluteString ?? "")") {
                 if imageVideoId != videoId { image = nil; avatar = nil }   // a reused row must not show another video's
                 imageVideoId = videoId
-                for candidate in [url, Self.frameURL(videoId)].compactMap({ $0 }) {
-                    if let hit = ThumbnailLoader.shared.cached(candidate, maxPixelSize: maxPixelSize) { image = hit; return }
-                    image = nil
-                    let loaded = await ThumbnailLoader.shared.load(candidate, maxPixelSize: maxPixelSize)
-                    guard !Task.isCancelled else { return }   // the row was reused for another video while loading
-                    image = loaded
-                    if loaded != nil { return }
-                }
-                image = nil
-                guard let avatarURL else { avatar = nil; return }
-                if let hit = ThumbnailLoader.shared.cached(avatarURL, maxPixelSize: Self.avatarPixels) { avatar = hit; return }
-                let loaded = await ThumbnailLoader.shared.load(avatarURL, maxPixelSize: Self.avatarPixels)
-                guard !Task.isCancelled else { return }
-                avatar = loaded
+                let loader = ThumbnailLoader.shared
+                if await loader.show([url, Self.frameURL(videoId)].compactMap(\.self), maxPixelSize: maxPixelSize, in: $image) { return }
+                // Up to ~290 pt (60% of a 480 pt-wide player placeholder's height) on a 2x display.
+                await loader.show([avatarURL].compactMap(\.self), maxPixelSize: 600, in: $avatar)
             }
     }
 
@@ -149,7 +181,33 @@ struct Thumbnail: View {
     static func frameURL(_ videoId: String) -> URL? {
         VideoID.isValid(videoId) ? URL(string: "https://i.ytimg.com/vi/\(videoId)/mq2.jpg") : nil
     }
+}
 
-    /// The avatar is drawn at most ~290 pt (60% of a 480 pt-wide player placeholder's height) on a 3x display.
-    private static let avatarPixels = 600
+/// A round channel avatar; without an image, the first letter of `name`.
+struct Avatar: View {
+    let url: URL?
+    var name = ""
+    let size: CGFloat
+    @State private var image: PlatformImage?
+
+    var body: some View {
+        Circle()
+            .fill(Style.fill)
+            .frame(width: size, height: size)
+            .overlay {
+                if let image {
+                    Image(platform: image).resizable().aspectRatio(contentMode: .fill)
+                } else if let initial = name.trimmingCharacters(in: .whitespaces).first {
+                    Text(String(initial).uppercased())
+                        .font(.system(size: size * 0.42, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .clipShape(.circle)
+            .task(id: url) {
+                image = nil   // a reused row must not show another channel's avatar
+                // At most 60 pt across: 360 px covers a 3x display with room to spare.
+                await ThumbnailLoader.shared.show([url].compactMap(\.self), maxPixelSize: 360, in: $image)
+            }
+    }
 }

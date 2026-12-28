@@ -4,13 +4,11 @@ import SwiftUI
 
 struct SearchView: View {
     @Bindable var model: SearchModel
-    @Environment(Navigator.self) private var nav
-    @Environment(PlaybackController.self) private var player: PlaybackController?
-    @Environment(DownloadManager.self) private var downloads: DownloadManager?
-    @Environment(Subscriptions.self) private var subscriptions: Subscriptions?
+    private var actions = VideoActions()
+    private var nav: Navigator { actions.nav }
+    private var player: PlaybackController? { actions.player }
+    private var subscriptions: Subscriptions? { actions.subscriptions }
 
-    @AppStorage("dearrowTitles") private var dearrowTitles = true
-    @AppStorage("dearrowThumbnails") private var dearrowThumbnails = true
     @State private var listFocus = 0
     @State private var suggestionFocus = 0
     @State private var suggestionSelection: String?
@@ -64,9 +62,7 @@ struct SearchView: View {
             .background {
                 ForEach(0..<8, id: \.self) { i in
                     let back = i >= 4, n = i % 4
-                    Button("") { cycleFilter(n, by: back ? -1 : 1) }
-                        .keyboardShortcut(KeyEquivalent(Character("\(n + 1)")), modifiers: back ? [.option, .shift] : .option)
-                        .opacity(0).allowsHitTesting(false)
+                    Color.clear.shortcut(KeyEquivalent(Character("\(n + 1)")), back ? [.option, .shift] : .option) { cycleFilter(n, by: back ? -1 : 1) }
                 }
             }
             TableList(items: model.rows, selection: $model.selection, rowHeight: 78, focusRequest: listFocus,
@@ -74,7 +70,7 @@ struct SearchView: View {
                       onDwell: { endSuggesting(); if $0.entry.kind == .video { player?.prefetch($0.id) } },
                       onKey: { key($0, $1) }, onReachEnd: { model.loadMore() }, onRowShown: { model.rowShown($0) },
                       thumbnailAhead: { $0.entry.kind == .video ? $0.thumbnail ?? Thumbnail.frameURL($0.id) : nil },
-                      contextMenu: [("Copy Link", { nav.copy(link($0)) }), ("Save for Offline", { _ = save($0) })]) { row in
+                      contextMenu: [("Copy Link", { nav.copy(link($0)) }), ("Save for Offline", { if $0.entry.kind == .video { actions.save($0.item) } })]) { row in
                 SearchRowView(row: row)
             }
             .overlay { status }
@@ -115,9 +111,8 @@ struct SearchView: View {
                   let row = model.rows.first(where: { $0.id == model.selection }) else { return }
             nav.copy(link(row))
         }
-        .onChange(of: dearrowTitles) { model.rebuild() }
+        .onDeArrowChange { model.rebuild() }
         .onChange(of: subscriptions?.ids) { model.rebuild() }
-        .onChange(of: dearrowThumbnails) { model.rebuild() }
         .onAppear {
             visible = true
             if nav.searchFocusRequest != seenFocusRequest || model.rows.isEmpty {
@@ -131,7 +126,7 @@ struct SearchView: View {
     }
 
     @ViewBuilder private var status: some View {
-        if let error = model.error {
+        if let error = model.failure.map(SearchModel.message) {
             ContentUnavailableView("Search failed", systemImage: "exclamationmark.triangle", description: Text(error))
         } else if model.isSearching, model.rows.isEmpty {
             ProgressView()
@@ -180,12 +175,11 @@ struct SearchView: View {
         return .handled
     }
 
-    private func activate(_ row: SearchRow) {
+    private func activate(_ row: EntryRow) {
         let e = row.entry
         switch e.kind {
         case .video:
-            player?.open(.init(videoId: e.id, title: e.title, channelName: e.channel ?? "", channelId: e.channelId,
-                               lengthSeconds: e.duration, publishedAt: nil, displayTitle: row.title, thumbnailURL: row.thumbnail))
+            player?.open(row.item)
         case .channel:
             nav.push(.channel(.id(e.id), name: e.title))
         case .playlist:
@@ -193,15 +187,7 @@ struct SearchView: View {
         }
     }
 
-    /// Videos only; channel rows keep `s` = subscribe.
-    private func save(_ row: SearchRow) -> Bool {
-        let e = row.entry
-        guard e.kind == .video, let downloads else { return false }
-        downloads.save(videoId: e.id, title: e.title, channelName: e.channel ?? "", channelId: e.channelId, lengthSeconds: e.duration)
-        return true
-    }
-
-    private func link(_ row: SearchRow) -> URL? {
+    private func link(_ row: EntryRow) -> URL? {
         switch row.entry.kind {
         case .video: YouTubeURL.watchURL(videoId: row.entry.id)
         case .channel: YouTubeURL.channel(.id(row.entry.id)).url
@@ -209,97 +195,47 @@ struct SearchView: View {
         }
     }
 
-    private func key(_ row: SearchRow, _ key: Character) -> Bool {
-        let e = row.entry
-        switch (key, e.kind) {
-        case ("d", .channel):
-            subscriptions?.toggle(e.id, name: e.title, thumbnail: e.thumbnail)
+    private func key(_ row: EntryRow, _ key: Character) -> Bool {
+        switch row.entry.kind {
+        case .video: return actions.key(row.item, key)
+        case .channel where key == "d":
+            subscriptions?.toggle(row.id, name: row.entry.title, thumbnail: row.entry.thumbnail)
             return subscriptions != nil
-        case ("d", .video):
-            subscriptions?.toggle(e.channelId, name: e.channel)
-            return subscriptions != nil
-        case ("s", .video):
-            return save(row)
-        case ("c", .video):
-            guard let id = e.channelId, ChannelID.isValid(id) else { return false }
-            nav.push(.channel(.id(id), name: e.channel))
-            return true
-        default:
-            return false
+        default: return false
         }
     }
 }
 
 /// A search result row; For You uses it too.
 struct SearchRowView: View {
-    let row: SearchRow
+    let row: EntryRow
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            switch row.entry.kind {
-            case .channel:
-                Avatar(id: row.id, url: row.thumbnail).frame(width: 60, height: 60).frame(width: 120)
-            default:
-                Thumbnail(videoId: row.id, url: row.thumbnail, channelId: row.entry.channelId).frame(width: 120)
+        switch row.entry.kind {
+        case .video:
+            VideoRow(item: row.item, showsChannel: row.entry.channel != nil, progress: row.progress) { RowNote(details) }
+        case .playlist:
+            VideoRow(item: row.item, showsChannel: row.entry.channel != nil) {
+                if let count = row.entry.count { RowNote("\(count) videos") }
             }
-            VStack(alignment: .leading, spacing: 3) {
-                Text(row.title).font(.body.weight(.medium)).lineLimit(2)
-                switch row.entry.kind {
-                case .video:
-                    if let channel = row.entry.channel { Text(channel).foregroundStyle(.secondary).lineLimit(1) }
-                    Text(details).font(.caption).foregroundStyle(.tertiary)
-                    if let progress = row.progress {
-                        ProgressView(value: progress)
-                            .progressViewStyle(.linear).controlSize(.small).frame(maxWidth: 160)
-                    }
-                case .channel:
+        case .channel:
+            HStack(alignment: .top, spacing: 10) {
+                Avatar(url: row.thumbnail, size: 60).frame(width: 120)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(row.title).font(.body.weight(.medium)).lineLimit(2)
                     if row.subscribed {
                         Text("Subscribed").font(.caption.weight(.medium))
                             .padding(.horizontal, 6).padding(.vertical, 2)
                             .background(.quaternary, in: .capsule)
                     }
-                case .playlist:
-                    if let channel = row.entry.channel { Text(channel).foregroundStyle(.secondary).lineLimit(1) }
-                    if let count = row.entry.count { Text("\(count) videos").font(.caption).foregroundStyle(.tertiary) }
                 }
             }
+            .listRow()
         }
-        .padding(.vertical, 3)
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var details: String {
-        var parts: [String] = []
-        if let d = row.entry.duration {
-            parts.append(Duration.seconds(d).formatted(.time(pattern: d >= 3600 ? .hourMinuteSecond : .minuteSecond)))
-        }
-        if let v = row.entry.views { parts.append("\(v.formatted(.number.notation(.compactName))) views") }
-        return parts.joined(separator: " · ")
-    }
-}
-
-/// A round channel avatar.
-struct Avatar: View {
-    /// Shown 60 pt across: 360 px covers a 3x display with room to spare.
-    private static let maxPixelSize = 360
-    let id: String
-    let url: URL?
-    @State private var image: NSImage?
-
-    var body: some View {
-        Circle()
-            .fill(.quaternary)
-            .overlay {
-                if let image { Image(nsImage: image).resizable().aspectRatio(contentMode: .fill) }
-            }
-            .clipShape(.circle)
-            .task(id: id) {
-                guard let url else { image = nil; return }
-                if let hit = ThumbnailLoader.shared.cached(url, maxPixelSize: Self.maxPixelSize) { image = hit; return }
-                image = nil   // a reused row must not show another channel's avatar
-                let loaded = await ThumbnailLoader.shared.load(url, maxPixelSize: Self.maxPixelSize)
-                guard !Task.isCancelled else { return }
-                image = loaded
-            }
+        [row.entry.duration.map(RowNote.duration), row.entry.views.map { "\($0.formatted(.number.notation(.compactName))) views" }]
+            .compactMap { $0 }.joined(separator: " · ")
     }
 }

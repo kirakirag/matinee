@@ -98,7 +98,6 @@ final class ChannelModel {
             return
         }
         isLoadingVideos = true
-        let store = store
         videosTask = Task {
             defer {
                 if !Task.isCancelled {
@@ -115,7 +114,7 @@ final class ChannelModel {
                 if name?.isEmpty != false { name = parsed.first?.channelName }
                 rebuild()
 
-                let latest = await Task.detached { (try? store.progress()) ?? [:] }.value
+                let latest = await store.watched()
                 try Task.checkCancellation()
                 progress = latest
                 rebuild()
@@ -184,18 +183,8 @@ final class ChannelModel {
                     notFound = true
                     return
                 }
-                playlistsError = Self.message(for: error)
+                playlistsError = PlaybackFailure.describe(error, as: "Couldn't load playlists")
             }
-        }
-    }
-
-    private static func message(for error: any Error) -> String {
-        let failure = PlaybackFailure.classify(error)
-        switch failure {
-        case .network, .timedOut: return "Couldn't load playlists: \(failure.message)"
-        default:
-            if case .failed(let message)? = error as? WorkerError { return "Couldn't load playlists: \(message.prefix(200))" }
-            return "Couldn't load playlists: \(failure.message)"
         }
     }
 }

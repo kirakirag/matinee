@@ -3,14 +3,11 @@ import SwiftUI
 
 struct HistoryView: View {
     @State private var model: HistoryModel
-    @Environment(Navigator.self) private var nav
-    @Environment(PlaybackController.self) private var player: PlaybackController?
-    @Environment(DownloadManager.self) private var downloads: DownloadManager?
-    @Environment(Subscriptions.self) private var subscriptions: Subscriptions?
+    private var actions = VideoActions()
+    private var nav: Navigator { actions.nav }
+    private var player: PlaybackController? { actions.player }
     @Environment(SyncController.self) private var sync: SyncController?
 
-    @AppStorage("dearrowTitles") private var dearrowTitles = true
-    @AppStorage("dearrowThumbnails") private var dearrowThumbnails = true
     @State private var showFilter = false
     @State private var selection: String?
     @State private var listFocus = 0
@@ -35,12 +32,12 @@ struct HistoryView: View {
                     .padding(8)
             }
             TableList(items: model.shown, selection: $selection, rowHeight: 78, focusRequest: listFocus,
-                      onActivate: { open($0) }, onDwell: { player?.prefetch($0.id) }, onKey: { $1 == "s" ? save($0) : channelKey($0.entry.channelId, $0.entry.channelName, $1) },
+                      onActivate: { player?.open($0.item) }, onDwell: { player?.prefetch($0.id) }, onKey: { actions.key($0.item, $1) },
                       thumbnailAhead: { $0.thumbnail },
-                      contextMenu: [("Copy Link", { nav.copy(YouTubeURL.watchURL(videoId: $0.entry.videoId)) }),
-                                    ("Save for Offline", { _ = save($0) }),
+                      contextMenu: [("Copy Link", { actions.copyLink($0.id) }),
+                                    ("Save for Offline", { actions.save($0.item) }),
                                     ("Remove from History", { remove($0) })]) { item in
-                HistoryRow(item: item)
+                VideoRow(item: item.item, progress: item.progress) { RowNote(item.entry.watchedAt) }
             }
         }
         .overlay {
@@ -48,8 +45,7 @@ struct HistoryView: View {
                 ContentUnavailableView.search(text: model.query)
             }
         }
-        .onChange(of: dearrowTitles) { model.rebuild() }
-        .onChange(of: dearrowThumbnails) { model.rebuild() }
+        .onDeArrowChange { model.rebuild() }
         .onChange(of: nav.filterRequest) {
             guard nav.section == .history, nav.paths[.history]?.isEmpty ?? true else { return }
             showFilter = true
@@ -58,16 +54,15 @@ struct HistoryView: View {
         .onChange(of: nav.copyRequest) {
             guard nav.section == .history, nav.paths[.history]?.isEmpty ?? true,
                   let item = model.shown.first(where: { $0.id == selection }) else { return }
-            nav.copy(YouTubeURL.watchURL(videoId: item.entry.videoId))
+            actions.copyLink(item.id)
         }
         .onChange(of: nav.deleteRequest) {
             guard isFront, let item = model.shown.first(where: { $0.id == selection }) else { return }
             remove(item)
         }
         // ⌘Z puts back the last one removed (a covered or hidden History doesn't take it).
-        .background {
-            Button("") { if let entry = model.undoRemove() { selection = entry.id } }.keyboardShortcut("z", modifiers: .command).opacity(0).allowsHitTesting(false)
-                .disabled(!isFront || model.recentlyRemoved == nil)
+        .shortcut("z", .command, disabled: !isFront || model.recentlyRemoved == nil) {
+            if let entry = model.undoRemove() { selection = entry.id }
         }
         .onAppear { listFocus += 1 }
         // The stack root reappears on every pop, so loading is tied to entering the section, not to appearing:
@@ -93,54 +88,9 @@ struct HistoryView: View {
         nav.show(notice: "Removed from History · ⌘Z to undo")
     }
 
-    private func open(_ item: HistoryItem) {
-        let e = item.entry
-        player?.open(.init(videoId: e.videoId, title: e.title, channelName: e.channelName, channelId: e.channelId,
-                           lengthSeconds: e.lengthSeconds, publishedAt: e.publishedAt,
-                           displayTitle: item.title, thumbnailURL: item.thumbnail))
-    }
-
-    private func save(_ item: HistoryItem) -> Bool {
-        let e = item.entry
-        downloads?.save(videoId: e.videoId, title: e.title, channelName: e.channelName, channelId: e.channelId,
-                        lengthSeconds: e.lengthSeconds)
-        return downloads != nil
-    }
-
-    /// `c` opens the video's channel, `d` subscribes to it or unsubscribes.
-    private func channelKey(_ id: String?, _ name: String, _ key: Character) -> Bool {
-        if key == "d", let subscriptions { subscriptions.toggle(id, name: name); return true }
-        guard key == "c", let id, ChannelID.isValid(id) else { return false }
-        nav.push(.channel(.id(id), name: name))
-        return true
-    }
-
     private func closeFilter() {
         model.query = ""
         showFilter = false
         listFocus += 1
-    }
-}
-
-private struct HistoryRow: View {
-    let item: HistoryItem
-    private var entry: HistoryEntry { item.entry }
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Thumbnail(videoId: entry.videoId, url: item.thumbnail, channelId: entry.channelId).frame(width: 120)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(item.title).font(.body.weight(.medium)).lineLimit(2)
-                Text(entry.channelName).foregroundStyle(.secondary).lineLimit(1)
-                Text(entry.watchedAt, format: .relative(presentation: .named))
-                    .font(.caption).foregroundStyle(.tertiary)
-                if let progress = item.progress {
-                    ProgressView(value: progress)
-                        .progressViewStyle(.linear).controlSize(.small).frame(maxWidth: 160)
-                }
-            }
-        }
-        .padding(.vertical, 3)
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

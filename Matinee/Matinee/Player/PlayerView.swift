@@ -271,21 +271,21 @@ private struct PlayerControls: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            if let q = player.queueInfo {
+            if let q = player.queue.info {
                 Button { player.handle(.previous) } label: { Image(systemName: "backward.end.fill") }
                     .disabled(q.position == 0)
             }
             Button { player.handle(.togglePause) } label: {
                 Image(systemName: player.isPaused ? "play.fill" : "pause.fill").frame(width: 18)
             }
-            if player.queueInfo == nil, PlaybackController.upNextEnabled, let next = player.upNext.first {
+            if player.queue.info == nil, PlaybackController.upNextEnabled, let next = player.upNext.first {
                 Button { player.handle(.next) } label: { Image(systemName: "forward.end.fill") }
                     .help("Up next: \(next.title) (N)")
             }
-            if let q = player.queueInfo {
+            if let q = player.queue.info {
                 Button { player.handle(.next) } label: { Image(systemName: "forward.end.fill") }
                     .disabled(q.position + 1 >= q.count)
-                if let title = player.queueTitle, !title.isEmpty {
+                if let title = player.queue.title, !title.isEmpty {
                     Text(title).lineLimit(1).truncationMode(.tail).frame(maxWidth: 220, alignment: .trailing)
                 }
                 Text("\(q.position + 1) of \(q.count)").monospacedDigit()

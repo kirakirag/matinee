@@ -14,29 +14,12 @@ struct SettingsView: View {
 
     let onSettingsChanged: () -> Void
 
-    private static let byteFormatter: ByteCountFormatter = {
-        let f = ByteCountFormatter()
-        f.countStyle = .file
-        return f
-    }()
-
-    private static let qualities: [(label: String, value: Int)] = [
-        ("Best", 0),
-        ("2160p", 2160),
-        ("1440p", 1440),
-        ("1080p", 1080),
-        ("720p", 720),
-        ("480p", 480),
-    ]
-
     var body: some View {
         NavigationStack {
             Form {
                 Section("Playback") {
                     Picker("Default quality", selection: $defaultQuality) {
-                        ForEach(Self.qualities, id: \.value) { q in
-                            Text(q.label).tag(q.value)
-                        }
+                        ForEach(SettingsFile.qualities, id: \.self) { Text($0 == 0 ? "Best" : "\($0)p").tag($0) }
                     }
                 }
 
@@ -73,7 +56,7 @@ struct SettingsView: View {
 
                 Section("SponsorBlock") {
                     ForEach(SponsorBlock.categories, id: \.id) { category in
-                        SponsorCategoryToggle(id: category.id, title: category.title, defaultOn: category.defaultOn)
+                        SkipToggle(id: category.id, title: category.title, defaultOn: category.defaultOn)
                     }
                 }
             }
@@ -111,7 +94,7 @@ struct SettingsView: View {
             HStack {
                 Text("Models ready")
                 Spacer()
-                Text(Self.byteFormatter.string(fromByteCount: app.localModels.bytesOnDisk))
+                Text(DownloadFormat.bytes(app.localModels.bytesOnDisk))
                     .foregroundStyle(.secondary)
             }
             Button("Delete models", role: .destructive) {
@@ -145,36 +128,10 @@ struct SettingsView: View {
     }
 }
 
-private struct SponsorCategoryToggle: View {
-    let id: String
-    let title: String
-    @State private var isOn: Bool
-
-    init(id: String, title: String, defaultOn: Bool) {
-        self.id = id
-        self.title = title
-        let stored = UserDefaults.standard.object(forKey: "sponsorblock.\(id)") as? Bool
-        _isOn = State(initialValue: stored ?? defaultOn)
-    }
-
-    var body: some View {
-        Toggle(title, isOn: $isOn)
-            .onChange(of: isOn) { _, value in
-                UserDefaults.standard.set(value, forKey: "sponsorblock.\(id)")
-            }
-    }
-}
-
 /// How much of the downloads limit is used, or, with no limit, how the downloads compare with the space left.
 private struct StorageBar: View {
     let used: Int64
     let limit: Int64?
-
-    private static let format: ByteCountFormatter = {
-        let f = ByteCountFormatter()
-        f.countStyle = .file
-        return f
-    }()
 
     private var free: Int64 {
         let values = try? URL.homeDirectory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
@@ -196,8 +153,8 @@ private struct StorageBar: View {
     }
 
     private var caption: String {
-        let usedText = Self.format.string(fromByteCount: used)
-        if let limit { return "\(usedText) of \(Self.format.string(fromByteCount: limit))" }
-        return "\(usedText) used · \(Self.format.string(fromByteCount: free)) free on this \(UIDevice.current.localizedModel)"
+        let usedText = DownloadFormat.bytes(used)
+        if let limit { return "\(usedText) of \(DownloadFormat.bytes(limit))" }
+        return "\(usedText) used · \(DownloadFormat.bytes(free)) free on this \(UIDevice.current.localizedModel)"
     }
 }
