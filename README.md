@@ -38,7 +38,7 @@ The window has a sidebar with one section per tab:
 - Subscriptions: the newest videos from the channels you follow, newest first. The feed is built from each channel's public RSS feed, opens straight from a local cache and refreshes in the background.
 - History: every video you played, with how far you got. A partly watched video resumes where you stopped.
 - Playlists: YouTube playlists opened from a link or from a channel page. They play in order and advance on their own. Matinee doesn't make or edit playlists of its own.
-- Downloads: videos and subtitles saved for offline viewing in `~/Movies/Matinee` on Mac and in the app on iOS. Finished videos are removed after watching. A storage limit removes the least recently used copies first, keeping the video playing and the one just saved.
+- Downloads: videos and subtitles saved for offline viewing in `~/Movies/Matinee` on Mac and in the app on iOS. On Mac you can also save only the sound, as an `.m4a` file. Finished videos are removed after watching; saved sound stays. A storage limit removes the least recently used copies first, keeping the video playing and the one just saved.
 - For You: recommendations ranked on your device (see below).
 - Settings.
 
@@ -79,11 +79,13 @@ In lists, on the selected item:
 | Key | Action |
 |---|---|
 | S | Save for offline |
+| ⇧S | Save only the sound |
 | D | Subscribe or unsubscribe |
 | C | Open the channel |
 | X | Not interested in this video (For You) |
 | ⇧X | Not interested in this channel (For You) |
 | ⌘Z | Undo the last dismissal (For You) or removal (History) |
+| F | Reveal in Finder (Downloads) |
 | Tab | Switch between Videos and Channels (Subscriptions) |
 | ⌥1 to ⌥4 | Step through Sort, Date, Type and Duration (Search; with ⇧ to go back) |
 
@@ -106,6 +108,7 @@ In the player:
 | V | Subtitles, the same way. Matinee remembers the language and turns it on for the next videos that have it |
 | A | Audio language, for videos dubbed into other languages. Matinee remembers the choice |
 | S | Save for offline |
+| ⇧S | Save only the sound |
 | D | Subscribe or unsubscribe |
 | C | Open the channel |
 | U | Undo the last SponsorBlock skip |

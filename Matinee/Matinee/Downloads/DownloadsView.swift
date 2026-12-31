@@ -18,15 +18,21 @@ struct DownloadsView: View {
     var body: some View {
         TableList(items: manager.items, selection: $selection, rowHeight: 78, focusRequest: listFocus,
                   onActivate: { activate($0) },
-                  contextMenu: [("Copy Link", { nav.copy(YouTubeURL.watchURL(videoId: $0.videoId)) }),
+                  onKey: { d, key in
+                      guard key == "f" else { return false }
+                      reveal(d)
+                      return true
+                  },
+                  contextMenu: [("Reveal in Finder", { reveal($0) }),
+                                ("Copy Link", { nav.copy(YouTubeURL.watchURL(videoId: $0.videoId)) }),
                                 ("Delete…", { deleting = $0 })]) { d in
             DownloadRow(download: d, manager: manager, missing: missing.contains(d.videoId),
-                        thumbnail: thumbnail(d.videoId))
+                        thumbnail: thumbnail(d.videoId), reveal: { reveal(d) })
         }
         .overlay {
             if manager.items.isEmpty {
                 ContentUnavailableView("No downloads", systemImage: "arrow.down.circle",
-                                       description: Text("S to save a video"))
+                                       description: Text("S to save a video, ⇧S for only its sound"))
             }
         }
         .onChange(of: nav.deleteRequest) {
@@ -69,6 +75,12 @@ struct DownloadsView: View {
         return DeArrow.thumbnailURL(videoId: videoId, time: time)
     }
 
+    /// Selects the file in Finder.
+    private func reveal(_ d: Download) {
+        guard let file = LocalCopy.file(for: d) else { return nav.show(notice: d.state == .done ? "File missing" : "Not saved yet") }
+        NSWorkspace.shared.activateFileViewerSelecting([file])
+    }
+
     /// Return plays a finished download (streaming if its file is gone) and retries a failed one.
     private func activate(_ d: Download) {
         switch d.state {
@@ -91,6 +103,7 @@ private struct DownloadRow: View {
     let manager: DownloadManager
     let missing: Bool
     let thumbnail: URL?
+    let reveal: () -> Void
 
     var body: some View {
         var item = download.item
@@ -120,7 +133,12 @@ private struct DownloadRow: View {
             if missing {
                 Text("File missing · plays online").foregroundStyle(.orange)
             } else {
-                Text(download.bytes.map(DownloadFormat.bytes) ?? "Saved").foregroundStyle(.tertiary)
+                HStack(spacing: 6) {
+                    Text((download.soundOnly ? "Sound only · " : "") + (download.bytes.map(DownloadFormat.bytes) ?? "Saved"))
+                        .foregroundStyle(.tertiary)
+                    Button("Reveal in Finder", systemImage: "folder", action: reveal)
+                        .labelStyle(.iconOnly).buttonStyle(.borderless).help("Reveal in Finder (F)")
+                }
             }
         case .failed(let message):
             Text(message.isEmpty ? "Failed · ↩ to retry" : "\(message) · ↩ to retry").foregroundStyle(.red).lineLimit(2)

@@ -36,6 +36,7 @@ struct HistoryView: View {
                       thumbnailAhead: { $0.thumbnail },
                       contextMenu: [("Copy Link", { actions.copyLink($0.id) }),
                                     ("Save for Offline", { actions.save($0.item) }),
+                                    ("Save Sound Only", { actions.save($0.item, soundOnly: true) }),
                                     ("Remove from History", { remove($0) })]) { item in
                 VideoRow(item: item.item, progress: item.progress) { RowNote(item.entry.watchedAt) }
             }

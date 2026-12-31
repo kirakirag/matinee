@@ -48,6 +48,7 @@ struct SyncExportTests {
         let db = try SQLite(path: source.path)
         try db.execute("ALTER TABLE history DROP COLUMN restored_at")
         try db.execute("UPDATE history SET position = 34")
+        try db.execute("ALTER TABLE download DROP COLUMN sound_only")
         try db.execute("PRAGMA user_version = 14")
         let original = try Data(contentsOf: source)
         let result = try Store.exportSync(from: source, to: output, deviceName: "Mac")

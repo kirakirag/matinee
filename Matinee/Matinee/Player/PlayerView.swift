@@ -2,7 +2,8 @@ import AppKit
 import MatineeKit
 import SwiftUI
 
-/// The in-window player: mpv's view, the list's thumbnail and title until the first frame, the phase and the controls.
+/// The in-window player: mpv's view, the list's thumbnail and title until the first frame (all along for saved sound),
+/// the phase and the controls.
 /// It stays in the window while dismissed, hidden: mpv's view is never re-created, and it only reports the first
 /// frame while it draws. The mini player (I) is the same view, shrunk to the window's bottom-right corner.
 struct PlayerView: View {
@@ -21,12 +22,12 @@ struct PlayerView: View {
             VideoSurface(view: player.videoView)
             // Not while dismissed (which pauses): that would read back and analyse a frame nobody sees, on the main
             // thread just as the list takes keys, and its selection would keep ⌘C from copying the list's link.
-            if player.phase == .playing, player.isPaused, player.isPresented {
+            if player.phase == .playing, player.isPaused, player.isPresented, !player.playingSound {
                 // Paused, the controls stay shown; the mini player has none.
                 LiveTextLayer(player: player, covered: player.isMini ? NSEdgeInsets() : NSEdgeInsets(
                     top: 0, left: 0, bottom: controlsHeight, right: showsPanel ? panelWidth : 0))
             }
-            if player.phase != .playing, let item = player.item {
+            if player.phase != .playing || player.playingSound, let item = player.item {
                 if player.isMini {
                     Thumbnail(videoId: item.videoId, url: item.thumbnailURL, channelId: item.channelId).overlay { status }
                 } else {

@@ -79,8 +79,8 @@ import os
     /// AirPods, media keys and Control Center.
     @ObservationIgnored private var nowPlaying: NowPlaying?
     @ObservationIgnored var onOpenChannel: ((ChannelRef, String) -> Void)?
-    /// Set by the app: saves the current video for offline viewing (`s` in the player).
-    @ObservationIgnored var onSaveOffline: ((Item) -> Void)?
+    /// Set by the app: saves the current video for offline viewing (`s` in the player), or only its sound (⇧S).
+    @ObservationIgnored var onSaveOffline: ((Item, _ soundOnly: Bool) -> Void)?
     /// Called when the user leaves a video watched to the end, so its download can go.
     @ObservationIgnored var onWatched: ((String) -> Void)?
     /// Set by the app: subscribes to the current video's channel, or unsubscribes (`d` in the player).
@@ -162,6 +162,8 @@ import os
     private(set) var hasSavedCopy = false
     /// The download is what's playing (not a stream).
     private(set) var playingSaved = false
+    /// What's playing is a download without video.
+    var playingSound: Bool { playingSaved && item?.soundOnly == true }
     /// The download's video height, once read from the file.
     private(set) var savedHeight: Int?
     /// The user picked a stream quality for a downloaded video; reloads stream instead of playing the file.
@@ -403,7 +405,9 @@ import os
             panelVisible.toggle()
             if panelVisible { loadPanel() }
         case .saveOffline:
-            if let item { onSaveOffline?(item) }
+            if let item { onSaveOffline?(item, false) }
+        case .saveSound:
+            if let item { onSaveOffline?(item, true) }
         case .toggleSubscription:
             if let item { onToggleSubscription?(item) }
         case .undoSkip:
@@ -689,10 +693,10 @@ import os
         }
     }
 
-    /// The finished download's file, unless it was removed meanwhile (then the video streams). Fills a pasted
-    /// link's metadata from the download row.
+    /// The finished download's file, unless it was removed meanwhile (then the video streams). Saved sound plays only
+    /// from Downloads: anywhere else the video was asked for. Fills a pasted link's metadata from the download row.
     private func localFile(for item: Item) -> URL? {
-        guard let d = try? store.download(videoId: item.videoId),
+        guard let d = try? store.download(videoId: item.videoId), d.soundOnly == item.soundOnly,
               let file = LocalCopy.file(for: d) else { return nil }
         if var current = self.item, current.videoId == d.videoId, current.title.isEmpty {
             current.title = d.title

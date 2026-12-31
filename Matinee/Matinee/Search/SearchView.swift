@@ -70,7 +70,8 @@ struct SearchView: View {
                       onDwell: { endSuggesting(); if $0.entry.kind == .video { player?.prefetch($0.id) } },
                       onKey: { key($0, $1) }, onReachEnd: { model.loadMore() }, onRowShown: { model.rowShown($0) },
                       thumbnailAhead: { $0.entry.kind == .video ? $0.thumbnail ?? Thumbnail.frameURL($0.id) : nil },
-                      contextMenu: [("Copy Link", { nav.copy(link($0)) }), ("Save for Offline", { if $0.entry.kind == .video { actions.save($0.item) } })]) { row in
+                      contextMenu: [("Copy Link", { nav.copy(link($0)) }), ("Save for Offline", { if $0.entry.kind == .video { actions.save($0.item) } }),
+                                    ("Save Sound Only", { if $0.entry.kind == .video { actions.save($0.item, soundOnly: true) } })]) { row in
                 SearchRowView(row: row)
             }
             .overlay { status }

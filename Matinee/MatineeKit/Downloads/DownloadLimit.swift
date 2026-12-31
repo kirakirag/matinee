@@ -58,10 +58,10 @@ import Foundation
     }
 
     @concurrent static func measure(store: Store, in directory: URL) async throws -> [DownloadCache.Entry] {
-        try store.downloadLastUses().compactMap { id, lastUsed in
+        try store.downloadLastUses().compactMap { id, soundOnly, lastUsed in
             try Task.checkCancellation()
             guard VideoID.isValid(id) else { return nil }
-            let file = directory.appending(path: "\(id).mp4")
+            let file = DownloadFiles.file(videoId: id, soundOnly: soundOnly, in: directory)
             guard let size = LocalCopy.fileSize(file), size > 0 else { return nil }
             return DownloadCache.Entry(videoId: id, bytes: size, lastUsed: lastUsed)
         }

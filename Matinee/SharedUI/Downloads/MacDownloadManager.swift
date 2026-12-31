@@ -52,25 +52,28 @@ import Observation
         storageLimit.enforce()
     }
 
-    /// Queues the video. Already saved or on its way: nothing happens; failed before: tried again.
-    func save(_ item: PlaybackItem) {
+    /// Queues the video, or only its sound. Already saved or on its way: nothing happens; failed before: tried again.
+    func save(_ item: PlaybackItem, soundOnly: Bool = false) {
         let videoId = item.videoId
         guard VideoID.isValid(videoId) else { return }
         if let existing = items.first(where: { $0.videoId == videoId }) {
-            switch existing.state {
-            case .failed: retry(videoId)
-            case .done where LocalCopy.file(for: existing, in: directory) == nil:
-                // The user removed the copy in Finder.
-                update(videoId) { $0.state = .queued; $0.bytes = nil }
+            let again = switch existing.state {
+            case .failed: true
+            case .done: LocalCopy.file(for: existing, in: directory) == nil   // the user removed the copy in Finder
+            case .queued, .downloading: false
+            }
+            if again {
+                update(videoId) { $0.state = .queued; $0.bytes = nil; $0.soundOnly = soundOnly }
                 startNext()
-            default: break
+            } else if existing.soundOnly != soundOnly {
+                onNotice?(soundOnly ? "Already in Downloads with video" : "Already in Downloads as sound only")
             }
             return
         }
-        let d = Download(item)
+        let d = Download(item, soundOnly: soundOnly)
         items.insert(d, at: 0)
         try? store.upsertDownload(d)
-        onNotice?("Saving “\(d.shownTitle)” for offline")
+        onNotice?(soundOnly ? "Saving the sound of “\(d.shownTitle)”" : "Saving “\(d.shownTitle)” for offline")
         startNext()
     }
 
@@ -101,9 +104,9 @@ import Observation
         }
     }
 
-    /// The player finished `videoId` (watched to the end): its download is no longer needed.
+    /// The player finished `videoId` (watched to the end): its video is no longer needed. Saved sound stays.
     func watched(_ videoId: String) {
-        guard let d = items.first(where: { $0.videoId == videoId }), d.state == .done else { return }
+        guard let d = items.first(where: { $0.videoId == videoId }), d.state == .done, !d.soundOnly else { return }
         guard delete(videoId) else { return }
         onNotice?("Deleted watched “\(d.shownTitle)” from Downloads")
     }
@@ -132,11 +135,11 @@ import Observation
             do {
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
                 let result = try await worker.download(videoId, to: directory, maxHeight: quality,
-                                                       progress: report)
+                                                       soundOnly: item.soundOnly, progress: report)
                 try Task.checkCancellation()
-                let file = directory.appending(path: "\(videoId).mp4")
+                let file = DownloadFiles.file(videoId: videoId, soundOnly: item.soundOnly, in: directory)
                 guard let size = LocalCopy.fileSize(file), size > 0 else {
-                    throw WorkerError.failed("The saved video is empty or missing.")
+                    throw WorkerError.failed("The saved file is empty or missing.")
                 }
                 finish(videoId) { d in
                     d.state = .done
@@ -148,7 +151,7 @@ import Observation
                         $0 > 0 && $0 < Double(Int.max) ? Int($0) : nil
                     }
                 }
-                extras.save(videoId, tracks: result.subtitles)
+                extras.save(videoId, tracks: item.soundOnly ? [] : result.subtitles)
                 storageLimit.enforce(saved: videoId)
             } catch {
                 guard !Task.isCancelled else { return }

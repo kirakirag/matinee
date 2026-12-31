@@ -16,7 +16,7 @@ struct TableList<Item: Identifiable & Equatable, Row: View>: NSViewRepresentable
     var onActivate: ((Item) -> Void)?
     /// Called with the selected item once the user's selection has stayed on it for 150 ms.
     var onDwell: ((Item) -> Void)?
-    /// Called with the selected item for an unmodified letter key; true means handled.
+    /// Called with the selected item for a letter key, a capital with ⇧; true means handled.
     var onKey: ((Item, Character) -> Bool)?
     /// Called when ↓ is pressed on the last row and when the last row scrolls into view (e.g. to load a next page).
     var onReachEnd: (() -> Void)?
@@ -246,8 +246,8 @@ struct TableList<Item: Identifiable & Equatable, Row: View>: NSViewRepresentable
             if mods.isEmpty, move == .down, numberOfRows > 0, selectedRow == numberOfRows - 1 { onDownAtEnd?() }
             guard mods.isEmpty, let move, let next = ListMotion.target(move, selected: selectedRow, firstVisible: firstVisible, count: numberOfRows,
                                                   isSelectable: isSelectable ?? { _ in true }) else {
-                if mods.isEmpty, !event.isARepeat, let ch = event.charactersIgnoringModifiers?.first,
-                   event.charactersIgnoringModifiers?.count == 1, onKey?(ch) == true { return }
+                if mods.isSubset(of: .shift), !event.isARepeat, let typed = event.charactersIgnoringModifiers, typed.count == 1,
+                   let ch = (mods.isEmpty ? typed.lowercased() : typed.uppercased()).first, onKey?(ch) == true { return }
                 return super.keyDown(with: event)
             }
             selectRowIndexes([next], byExtendingSelection: false)

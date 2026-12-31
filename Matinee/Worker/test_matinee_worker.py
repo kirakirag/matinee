@@ -513,6 +513,22 @@ class WorkerTests(unittest.TestCase):
             self.assertEqual(out, {'file': os.path.join(d, 'a' * 11 + '.mp4'), 'bytes': 100, 'title': 'Ti',
                                    'channel': 'Ch', 'channel_id': CHANNEL, 'duration': 9.0, 'subtitles': []})
 
+    def test_sound_only_download_saves_an_m4a(self):
+        import tempfile
+
+        def download(ydl, vid):
+            info = fake_download(ydl, vid)
+            os.rename(os.path.join(out_dir(ydl), vid + '.mp4'), os.path.join(out_dir(ydl), vid + '.m4a'))
+            return info
+        StubYDL.downloader = download
+        with tempfile.TemporaryDirectory() as d:
+            out = worker.download_op({'rid': 1, 'id': 'a' * 11, 'dir': d, 'sound_only': True}, lambda e: None)
+            self.assertEqual(out['file'], os.path.join(d, 'a' * 11 + '.m4a'))
+        opts = StubYDL.made[0].opts
+        self.assertEqual(opts['format'], 'ba[ext=m4a]/ba/b')
+        self.assertEqual(opts['postprocessors'], [{'key': 'FFmpegExtractAudio', 'preferredcodec': 'm4a'}])
+        self.assertNotIn('merge_output_format', opts)
+
     def test_worker_cleanup_preserves_unrelated_files(self):
         import tempfile
         vid = 'a' * 11

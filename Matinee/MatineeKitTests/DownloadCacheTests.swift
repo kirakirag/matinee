@@ -29,9 +29,9 @@ private func entry(_ id: String, _ bytes: Int64, _ day: Double) -> DownloadCache
     for id in ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc", "ddddddddddd"] {
         try store.upsertDownload(Download(videoId: id, title: "", channelName: "", channelId: nil,
                                           lengthSeconds: nil, state: id == "ccccccccccc" ? .queued : .done,
-                                          bytes: 42, addedAt: saved))
+                                          bytes: 42, addedAt: saved, soundOnly: id == "bbbbbbbbbbb"))
         if id != "ddddddddddd" {
-            try Data(repeating: 1, count: 10).write(to: dir.appending(path: "\(id).mp4"))
+            try Data(repeating: 1, count: 10).write(to: dir.appending(path: id == "bbbbbbbbbbb" ? "\(id).m4a" : "\(id).mp4"))
         }
         try store.upsert([HistoryEntry(videoId: id, title: "", channelId: nil, channelName: "",
                                        lengthSeconds: nil, publishedAt: nil,

@@ -26,6 +26,22 @@ private func download(_ id: String, _ state: Download.State, addedAt: TimeInterv
     #expect(try s.downloads() == [b])
 }
 
+@Test func soundOnlyIsKeptAndHasItsOwnFile() throws {
+    let s = try Store.inMemory()
+    var d = download("aaaaaaaaaaa", .done)
+    d.soundOnly = true
+    try s.upsertDownload(d)
+    #expect(try s.downloads() == [d])
+    let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    try Data("x".utf8).write(to: dir.appending(path: "aaaaaaaaaaa.mp4"))
+    #expect(LocalCopy.file(for: d, in: dir) == nil)
+    let sound = dir.appending(path: "aaaaaaaaaaa.m4a")
+    try Data("x".utf8).write(to: sound)
+    #expect(LocalCopy.file(for: d, in: dir) == sound)
+}
+
 @Test func failedDownloadKeepsItsErrorAndRetries() throws {
     let s = try Store.inMemory()
     try s.upsertDownload(download("aaaaaaaaaaa", .failed("Video unavailable")))
@@ -45,7 +61,7 @@ private func download(_ id: String, _ state: Download.State, addedAt: TimeInterv
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     let id = "aaaaaaaaaaa"
     let keep = ["bbbbbbbbbbb.mp4", "\(id).notes", "\(id).mp4.backup", "\(id).f137.txt", "\(id).film.part"]
-    let remove = ["\(id).mp4", "\(id).mp4.part", "\(id).f137.mp4", "\(id).f251.webm.part",
+    let remove = ["\(id).mp4", "\(id).m4a", "\(id).m4a.part", "\(id).mp4.part", "\(id).f137.mp4", "\(id).f251.webm.part",
                   "\(id).mp4.ytdl", "\(id).f140.m4a.part-Frag18", "\(id).temp.mp4",
                   "\(id).video.part", "\(id).audio.resume", "\(id).video.mp4", "\(id).audio.m4a",
                   "\(id).subtitles.json", "\(id).en.auto.srt"]
@@ -82,6 +98,19 @@ private func download(_ id: String, _ state: Download.State, addedAt: TimeInterv
     #expect(try s.segments(videoId: "aaaaaaaaaaa")?.count == 1)
     try s.upsertDownload(download("aaaaaaaaaaa", .queued))
     #expect(try s.downloads().count == 1)
+}
+
+@Test func downloadsFromVersion15KeepTheirVideo() throws {
+    let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appending(path: "v15.sqlite")
+    let saved = download("aaaaaaaaaaa", .done)
+    try Store(path: url).upsertDownload(saved)
+    var h: OpaquePointer?
+    #expect(sqlite3_open(url.path, &h) == SQLITE_OK)
+    #expect(sqlite3_exec(h, "ALTER TABLE download DROP COLUMN sound_only; PRAGMA user_version = 15;", nil, nil, nil) == SQLITE_OK)
+    sqlite3_close(h)
+    #expect(try Store(path: url).downloads() == [saved])
 }
 
 @Test func missingFileFallsBackToStreaming() throws {

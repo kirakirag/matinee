@@ -1,13 +1,13 @@
 import Foundation
 
 public enum PlayerCommand: Equatable, Sendable {
-    case togglePause, seek(Double), volume(Int), speedStep(Int), fullscreen, close, next, previous, openChannel, quality, subtitles, audio, undoSkip, saveOffline, toggleComments, toggleSubscription, stop, undoGesture
+    case togglePause, seek(Double), volume(Int), speedStep(Int), fullscreen, close, next, previous, openChannel, quality, subtitles, audio, undoSkip, saveOffline, saveSound, toggleComments, toggleSubscription, stop, undoGesture
 }
 
 public enum SpecialKey: Sendable { case left, right, up, down, escape, space }
 
 public enum PlayerKeyMap {
-    /// Player keys. Any ⌘/⌥/⌃ gives nil, and shift only counts on `,` and `.` (how those arrive on some layouts) and on ⇧N / ⇧P.
+    /// Player keys. Any ⌘/⌥/⌃ gives nil, and shift only counts on `,` and `.` (how those arrive on some layouts) and on ⇧N / ⇧P / ⇧S.
     public static func command(_ chord: KeyChord, special: SpecialKey?) -> PlayerCommand? {
         guard !chord.command, !chord.option, !chord.control else { return nil }
         if let special {
@@ -30,6 +30,7 @@ public enum PlayerKeyMap {
             switch chord.key {
             case "n": return .next
             case "p": return .previous
+            case "s": return .saveSound
             default: return nil
             }
         }

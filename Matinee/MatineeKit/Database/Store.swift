@@ -128,6 +128,7 @@ public final class Store: Sendable {
         WHERE t.kind = 'dismissal' AND t.item_id = dismissal.video_id AND t.deleted_at >= dismissal.at;
         DELETE FROM sync_tombstone WHERE kind = 'dismissal' AND item_id IN (SELECT video_id FROM dismissal);
         """,
+        "ALTER TABLE download ADD COLUMN sound_only INTEGER NOT NULL DEFAULT 0;",
     ]
 
     private func read<T: Sendable>(_ body: @Sendable (SQLite) throws -> T) throws -> T { try db.withLock { try body($0) } }
@@ -351,7 +352,7 @@ public final class Store: Sendable {
 
     // MARK: Downloads
 
-    private static let downloadColumns = "video_id, title, channel_name, channel_id, length_seconds, state, error, bytes, added_at"
+    private static let downloadColumns = "video_id, title, channel_name, channel_id, length_seconds, state, error, bytes, added_at, sound_only"
 
     private static func downloadRow(_ r: SQLite.Row) -> Download {
         let state: Download.State = switch r.text(5) {
@@ -362,7 +363,7 @@ public final class Store: Sendable {
         }
         return Download(videoId: r.text(0)!, title: r.text(1)!, channelName: r.text(2)!, channelId: r.text(3),
                         lengthSeconds: r.int(4), state: state, bytes: r.int(7),
-                        addedAt: r.date(8)!)
+                        addedAt: r.date(8)!, soundOnly: r.int(9) == 1)
     }
 
     /// Newest first.
@@ -381,8 +382,8 @@ public final class Store: Sendable {
         case .done: ("done", nil)
         case .failed(let message): ("failed", message)
         }
-        try run("INSERT OR REPLACE INTO download(\(Self.downloadColumns)) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            d.videoId, d.title, d.channelName, d.channelId, d.lengthSeconds, state, error, d.bytes, d.addedAt)
+        try run("INSERT OR REPLACE INTO download(\(Self.downloadColumns)) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            d.videoId, d.title, d.channelName, d.channelId, d.lengthSeconds, state, error, d.bytes, d.addedAt, d.soundOnly ? 1 : 0)
     }
 
     public func removeDownload(videoId: String) throws {
@@ -390,12 +391,12 @@ public final class Store: Sendable {
     }
 
     /// Fetch all last-use dates in one query. A video played before it was saved counts from its save date.
-    func downloadLastUses() throws -> [(id: String, date: Date)] {
+    func downloadLastUses() throws -> [(id: String, soundOnly: Bool, date: Date)] {
         try rows("""
-            SELECT d.video_id, MAX(d.added_at, COALESCE(h.watched_at, d.added_at))
+            SELECT d.video_id, d.sound_only, MAX(d.added_at, COALESCE(h.watched_at, d.added_at))
             FROM download AS d LEFT JOIN history AS h USING(video_id)
             WHERE d.state = 'done'
-            """) { ($0.text(0)!, $0.date(1)!) }
+            """) { ($0.text(0)!, $0.int(1) == 1, $0.date(2)!) }
     }
 
     // MARK: Resolved streams (kept across launches until they expire)

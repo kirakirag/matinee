@@ -12,10 +12,12 @@ public struct Download: Sendable, Equatable, Identifiable {
     public var state: State
     public var bytes: Int?
     public let addedAt: Date
+    /// Only the sound is saved, as `<id>.m4a`.
+    public var soundOnly: Bool
     public var id: String { videoId }
 
     public init(videoId: String, title: String, channelName: String, channelId: String?, lengthSeconds: Int?,
-                state: State, bytes: Int?, addedAt: Date) {
+                state: State, bytes: Int?, addedAt: Date, soundOnly: Bool = false) {
         self.videoId = videoId
         self.title = title
         self.channelName = channelName
@@ -24,6 +26,7 @@ public struct Download: Sendable, Equatable, Identifiable {
         self.state = state
         self.bytes = bytes
         self.addedAt = addedAt
+        self.soundOnly = soundOnly
     }
 }
 
@@ -47,7 +50,9 @@ public enum DownloadFiles {
         return URL(filePath: home, directoryHint: .isDirectory).appending(path: "Movies/Matinee", directoryHint: .isDirectory)
     }()
 
-    public static func file(videoId: String) -> URL { directory.appending(path: "\(videoId).mp4") }
+    public static func file(videoId: String, soundOnly: Bool = false, in dir: URL = directory) -> URL {
+        dir.appending(path: "\(videoId).\(soundOnly ? "m4a" : "mp4")")
+    }
 
     /// The Movies folder is user-visible. Only remove regular files with a name Matinee generates.
     public static func removeAll(videoId: String, in dir: URL) throws {
@@ -66,7 +71,7 @@ public enum DownloadFiles {
     }
 
     private static func isDownloadFile(_ suffix: Substring) -> Bool {
-        if ["mp4", "subtitles.json", "video.mp4", "audio.m4a"].contains(suffix) { return true }
+        if ["mp4", "m4a", "subtitles.json", "video.mp4", "audio.m4a"].contains(suffix) { return true }
         if suffix.wholeMatch(of: /(?:video|audio)\.(?:part|resume)/) != nil { return true }
         if suffix.wholeMatch(of: /[\p{L}\p{N}-]{1,35}(?:\.auto)?\.srt/) != nil { return true }
         // Keep these media and fragment suffixes in sync with PARTIAL_RE in matinee_worker.py.

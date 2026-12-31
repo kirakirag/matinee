@@ -73,7 +73,7 @@ struct PlayerKeyMapTests {
 
     @Test func sSavesOfflineInThePlayer() {
         #expect(PlayerKeyMap.command(KeyChord(key: "s"), special: nil) == .saveOffline)
-        #expect(PlayerKeyMap.command(KeyChord(key: "s", shift: true), special: nil) == nil)
+        #expect(PlayerKeyMap.command(KeyChord(key: "s", shift: true), special: nil) == .saveSound)
     }
 
     @Test func minusAndEqualsSetTheVolumeEvenWhileThePanelHasTheArrows() {

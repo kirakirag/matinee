@@ -17,6 +17,7 @@ struct SyncStoreTests {
         do {
             let db = try SQLite(path: url.path)
             try db.execute("ALTER TABLE history DROP COLUMN restored_at")
+            try db.execute("ALTER TABLE download DROP COLUMN sound_only")
             try db.execute("DROP INDEX imported_watched")
             try db.execute("INSERT INTO channel VALUES ('UC1', 'Restored', NULL, 100)")
             try db.execute("INSERT INTO sync_tombstone VALUES ('channel', 'UC1', 150)")

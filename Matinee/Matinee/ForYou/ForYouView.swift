@@ -32,6 +32,7 @@ struct ForYouView: View {
                       thumbnailAhead: { $0.thumbnail ?? Thumbnail.frameURL($0.id) },
                       contextMenu: [("Copy Link", { actions.copyLink($0.id) }),
                                     ("Save for Offline", { actions.save($0.item) }),
+                                    ("Save Sound Only", { actions.save($0.item, soundOnly: true) }),
                                     ("Not Interested", { dismiss($0, channel: false) }),
                                     ("Hide Channel", { dismiss($0, channel: true) })]) { row in
                 SearchRowView(row: row)
@@ -58,7 +59,7 @@ struct ForYouView: View {
             guard isFront, let selection else { return }
             actions.copyLink(selection)
         }
-        // ⇧X (the table only passes unmodified keys on) and ⌘Z; a hidden or covered For You doesn't take them.
+        // ⇧X and ⌘Z; a hidden or covered For You doesn't take them.
         .shortcut("x", .shift) { if let row = selectedRow { dismiss(row, channel: true) } }
         .shortcut("z", .command) { if model.session.undo() { nav.show(notice: "Brought back") } }
         .onDeArrowChange { model.rebuild() }

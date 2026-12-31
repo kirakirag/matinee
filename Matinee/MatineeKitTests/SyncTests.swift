@@ -186,6 +186,7 @@ import Testing
                                         channel_name TEXT NOT NULL, watched_at REAL NOT NULL)
             """)
         try raw.execute("INSERT INTO imported_watch VALUES ('v2', 'Takeout', NULL, 'Existing', 170)")
+        try raw.execute("CREATE TABLE download(video_id TEXT PRIMARY KEY)")
         try raw.execute("PRAGMA user_version = 13")
 
         let store = try Store(path: url)

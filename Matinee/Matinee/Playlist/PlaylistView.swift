@@ -36,7 +36,8 @@ struct PlaylistView: View {
                       onKey: { actions.key($0.item, $1) }, onReachEnd: { model.load() },
                       thumbnailAhead: { $0.thumbnail },
                       contextMenu: [("Copy Link", { actions.copyLink($0.id) }),
-                                    ("Save for Offline", { actions.save($0.item) })]) { row in
+                                    ("Save for Offline", { actions.save($0.item) }),
+                                    ("Save Sound Only", { actions.save($0.item, soundOnly: true) })]) { row in
                 VideoRow(item: row.item, showsChannel: row.entry.channel != nil, progress: row.progress) {
                     if let duration = row.entry.duration { RowNote(RowNote.duration(duration)) }
                 }

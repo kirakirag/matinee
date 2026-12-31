@@ -211,6 +211,16 @@ private final class Seen: @unchecked Sendable {
     let line = try String(contentsOf: log, encoding: .utf8)
     #expect(line.contains("\"op\":\"download\"") && line.contains("\"max_height\":1080"))
     #expect(line.contains("\"dir\":\"\\/m\"") || line.contains("\"dir\":\"/m\""))
+    #expect(!line.contains("sound_only"))
+}
+
+@Test func soundOnlyDownloadAsksForTheSound() async throws {
+    let log = tempFile()
+    defer { try? FileManager.default.removeItem(at: log) }
+    let w = fake(env: ["MODE": "download", "LOG": log.path])
+    _ = try await w.download("testVideo01", to: URL(filePath: "/m"), soundOnly: true) { _ in }
+    await w.shutdown()
+    #expect(try String(contentsOf: log, encoding: .utf8).contains("\"sound_only\":true"))
 }
 
 @Test func progressKeepsADownloadAlive() async throws {

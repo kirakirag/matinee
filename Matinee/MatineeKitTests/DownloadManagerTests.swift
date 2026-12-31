@@ -71,6 +71,39 @@ import AVFoundation
         #expect(try store.download(videoId: id) == nil)
     }
 
+    #if os(macOS)
+    @Test func savedSoundStaysAfterListeningAndIsNotReplacedByTheVideo() throws {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sound = Download(videoId: id, title: "", channelName: "", channelId: nil, lengthSeconds: nil,
+                             state: .done, bytes: 1, addedAt: Date(timeIntervalSince1970: 123), soundOnly: true)
+        try store.upsertDownload(sound)
+        let file = directory.appending(path: "\(id).m4a")
+        try Data("x".utf8).write(to: file)
+        let downloads = manager()
+        var notices: [String] = []
+        downloads.onNotice = { notices.append($0) }
+        downloads.watched(id)
+        downloads.save(PlaybackItem(videoId: id), soundOnly: true)
+        #expect(notices.isEmpty)
+        downloads.save(PlaybackItem(videoId: id))
+        #expect(notices == ["Already in Downloads as sound only"])
+        #expect(downloads.items == [sound])
+        #expect(downloads.delete(id))
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+
+    @Test func savingAgainAfterAFailureTakesTheNewChoice() throws {
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try store.upsertDownload(Download(videoId: id, title: "", channelName: "", channelId: nil, lengthSeconds: nil,
+                                          state: .failed("Offline"), bytes: nil, addedAt: .now))
+        let downloads = manager()
+        downloads.save(PlaybackItem(videoId: id), soundOnly: true)
+        #expect(downloads.items.map(\.soundOnly) == [true])
+        #expect(try store.download(videoId: id)?.soundOnly == true)
+        downloads.delete(id)
+    }
+    #endif
+
     #if os(iOS)
     @Test func finishingADownloadPreservesAnExistingFolder() async throws {
         defer { try? FileManager.default.removeItem(at: directory) }

@@ -52,7 +52,8 @@ struct FeedView: View {
                           onActivate: { player?.open($0.item) }, onDwell: { player?.prefetch($0.id) }, onKey: { actions.key($0.item, $1) },
                           thumbnailAhead: { $0.thumbnail ?? Thumbnail.frameURL($0.id) },
                           contextMenu: [("Copy Link", { actions.copyLink($0.id) }),
-                                        ("Save for Offline", { actions.save($0.item) })]) { row in
+                                        ("Save for Offline", { actions.save($0.item) }),
+                                        ("Save Sound Only", { actions.save($0.item, soundOnly: true) })]) { row in
                     VideoRow(item: row.item, progress: row.progress) { RowNote(row.video.publishedAt) }
                 }
                 if let failed = model.lastResult?.failed, !failed.isEmpty {

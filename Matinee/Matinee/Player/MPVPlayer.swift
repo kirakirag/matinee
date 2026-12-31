@@ -204,7 +204,7 @@ final class MPVPlayer {
         case .volume(let v): command(["add", "volume", String(v)])
         case .speedStep(let n):
             set(speed: min(max(speed + Double(n) * 0.25, 0.25), 4.0))
-        case .fullscreen, .close, .next, .previous, .openChannel, .quality, .subtitles, .audio, .undoSkip, .saveOffline, .toggleComments, .toggleSubscription, .stop, .undoGesture: break
+        case .fullscreen, .close, .next, .previous, .openChannel, .quality, .subtitles, .audio, .undoSkip, .saveOffline, .saveSound, .toggleComments, .toggleSubscription, .stop, .undoGesture: break
         }
     }
 

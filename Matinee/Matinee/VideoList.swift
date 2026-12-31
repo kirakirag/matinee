@@ -1,7 +1,7 @@
 import MatineeKit
 import SwiftUI
 
-/// What every list does with a video: Return plays it, `s` saves it for offline, `c` opens its channel, `d` subscribes to
+/// What every list does with a video: Return plays it, `s` saves it for offline, ⇧S only its sound, `c` opens its channel, `d` subscribes to
 /// that or unsubscribes.
 @MainActor struct VideoActions: DynamicProperty {
     @Environment(Navigator.self) var nav
@@ -11,14 +11,15 @@ import SwiftUI
 
     func copyLink(_ videoId: String) { nav.copy(YouTubeURL.watchURL(videoId: videoId)) }
 
-    @discardableResult func save(_ item: PlaybackItem) -> Bool {
-        downloads?.save(item)
+    @discardableResult func save(_ item: PlaybackItem, soundOnly: Bool = false) -> Bool {
+        downloads?.save(item, soundOnly: soundOnly)
         return downloads != nil
     }
 
     func key(_ item: PlaybackItem, _ key: Character) -> Bool {
         switch key {
         case "s": return save(item)
+        case "S": return save(item, soundOnly: true)
         case "d":
             subscriptions?.toggle(item.channelId, name: item.channelName)
             return subscriptions != nil

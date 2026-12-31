@@ -120,7 +120,7 @@ struct MatineeApp: App {
             player?.loadMoreComments = { cursor in try await listWorker.moreComments(cursor: cursor, n: 20) }
             player?.loadReplies = { cursor, id in try await listWorker.replies(cursor: cursor, of: id, n: 10) }
         }
-        player?.onSaveOffline = { [weak downloads] in downloads?.save($0) }
+        player?.onSaveOffline = { [weak downloads] in downloads?.save($0, soundOnly: $1) }
         player?.onWatched = { [weak downloads] in downloads?.watched($0) }
         downloads?.playing = { [weak player] in player?.item?.videoId }
         player?.onOpenChannel = { [weak nav] ref, name in nav?.push(.channel(ref, name: name)) }

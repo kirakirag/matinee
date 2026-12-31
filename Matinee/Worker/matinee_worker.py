@@ -8,7 +8,8 @@ Request:  {"rid": int, "op": "resolve", "id": str, "clients": [str] | absent, "m
            in one file, null when there is none; at least one of the two is set)
           {"rid": int, "op": "list", "url": str, "n": int}  (flat listing; url must match LIST_URL_RE)
           {"rid": int, "op": "more", "cursor": int, "n": int}  (next page of a list or comments cursor)
-          {"rid": int, "op": "download", "id": str, "dir": str (absolute, existing), "max_height": int (144…4320) | absent}
+          {"rid": int, "op": "download", "id": str, "dir": str (absolute, existing), "max_height": int (144…4320) | absent,
+           "sound_only": true | absent}  (sound_only saves <id>.m4a, otherwise <id>.mp4)
           {"rid": int, "op": "comments", "id": str, "n": int (1…100) | absent}  (first page of top-level comments,
            top first; replies {"comments": [{"id", "text", "author", "author_id", "likes", "time", "is_uploader",
            "hearted", "reply_count", "has_replies"}], "count": int|null, "cursor", "done"}; `more` with the cursor
@@ -523,6 +524,7 @@ def download_op(req, emit):
     if not isinstance(directory, str) or not os.path.isabs(directory) or not os.path.isdir(directory):
         raise ValueError('invalid dir')
     max_height = valid_max_height(req)
+    sound_only = req.get('sound_only') is True
     progress = Progress()
     last = [0.0]
     stop = threading.Event()   # ends the "finishing" lines
@@ -557,7 +559,11 @@ def download_op(req, emit):
     del opts['skip_download']
     opts['format_sort'] = [f'res:{max_height}' if max_height else 'res', 'vcodec:vp9']   # best first, 4K included
     opts['outtmpl'] = os.path.join(directory.replace('%', '%%'), vid + '.%(ext)s')   # the dir is not a template
-    opts['merge_output_format'] = 'mp4'
+    if sound_only:
+        opts['format'] = 'ba[ext=m4a]/ba/b'
+        opts['postprocessors'] = [{'key': 'FFmpegExtractAudio', 'preferredcodec': 'm4a'}]   # leaves an .m4a as it is
+    else:
+        opts['merge_output_format'] = 'mp4'
     opts['progress_hooks'] = [hook]
     opts['postprocessor_hooks'] = [postprocessing]
     if os.environ.get('MATINEE_FFMPEG'):
@@ -577,7 +583,7 @@ def download_op(req, emit):
         stop.set()
         with CANCELLED_LOCK:
             CANCELLED.discard(rid)
-    file = os.path.join(directory, vid + '.mp4')
+    file = os.path.join(directory, vid + ('.m4a' if sound_only else '.mp4'))
     return {
         'file': file,
         'bytes': os.path.getsize(file),

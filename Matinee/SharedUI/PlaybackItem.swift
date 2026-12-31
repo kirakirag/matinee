@@ -16,6 +16,8 @@ struct PlaybackItem: Equatable, Identifiable {
     var thumbnailURL: URL?
     /// Where to start (a pasted link's `t=`), instead of the history's resume position.
     var startAt: Double?
+    /// A download of only the sound: plays that instead of streaming the video.
+    var soundOnly = false
 
     var id: String { videoId }
     var shownTitle: String { displayTitle ?? title }
@@ -57,13 +59,14 @@ extension HistoryItem {
 
 extension Download {
     var item: PlaybackItem {
-        PlaybackItem(videoId: videoId, title: title, channelName: channelName, channelId: channelId, lengthSeconds: lengthSeconds)
+        PlaybackItem(videoId: videoId, title: title, channelName: channelName, channelId: channelId, lengthSeconds: lengthSeconds,
+                     soundOnly: soundOnly)
     }
 
     var shownTitle: String { title.isEmpty ? videoId : title }
 
-    init(_ item: PlaybackItem) {
+    init(_ item: PlaybackItem, soundOnly: Bool = false) {
         self.init(videoId: item.videoId, title: item.title, channelName: item.channelName, channelId: item.channelId,
-                  lengthSeconds: item.lengthSeconds, state: .queued, bytes: nil, addedAt: .now)
+                  lengthSeconds: item.lengthSeconds, state: .queued, bytes: nil, addedAt: .now, soundOnly: soundOnly)
     }
 }

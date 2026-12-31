@@ -208,14 +208,15 @@ public actor WorkerClient {
         return reply.playlists.filter { PlaylistID.isValid($0.id) }
     }
 
-    /// Downloads the video into `dir` as `<id>.mp4`, reporting progress as it goes. Each progress line restarts the
+    /// Downloads the video into `dir` as `<id>.mp4`, or its sound as `<id>.m4a`, reporting progress as it goes. Each progress line restarts the
     /// request's timeout, so only a stalled download times out. Cancelling the task stops the download in the worker.
-    public func download(_ id: String, to dir: URL, maxHeight: Int? = nil,
+    public func download(_ id: String, to dir: URL, maxHeight: Int? = nil, soundOnly: Bool = false,
                          progress: @escaping @Sendable (DownloadProgress) -> Void) async throws -> Downloaded {
         guard VideoID.isValid(id) else { throw WorkerError.invalidID }
         var fields: [String: Any] = ["op": "download", "id": id, "dir": dir.path]
         fields["max_height"] = maxHeight
-        return try await request(fields, destination: dir.appending(path: "\(id).mp4"), progress: progress)
+        if soundOnly { fields["sound_only"] = true }
+        return try await request(fields, destination: DownloadFiles.file(videoId: id, soundOnly: soundOnly, in: dir), progress: progress)
     }
 
     /// Starts the worker ahead of the first request. A failed warm-up never prevents a later retry.
